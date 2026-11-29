@@ -606,6 +606,163 @@ class PromptBuilderTest {
     }
 
     @Test
+    fun stripLeakedOocRemovesTrailingMeta() {
+        val leaked = """
+            *Without waiting for an answer, Norma presses another button.*
+            "Carlos, can you catch him?" *she challenges with a mischievous grin.*
+
+            (OOC: Varies sentence structure and opens differently to avoid mirroring last reply. Shifts focus from the 'why' to the 'now what'.)
+        """.trimIndent()
+        val cleaned = builder.stripLeakedOoc(leaked)
+        assertTrue(cleaned.contains("can you catch him"))
+        assertFalse(cleaned.contains("OOC"))
+        assertFalse(cleaned.contains("Varies sentence structure"))
+    }
+
+    @Test
+    fun stripLeakedOocRemovesNotesBlocks() {
+        val onlyNotes = builder.stripLeakedOoc(
+            "*smiles*\n\n[Notes for Norma: Vary sentence structure.]",
+        )
+        assertEquals("*smiles*", onlyNotes)
+        val mixed = builder.stripLeakedOoc(
+            "Hello there.\n\n[Notes for Norma: (OOC: Vary openings.)]\n\n*waves*",
+        )
+        assertTrue(mixed.contains("Hello there."))
+        assertTrue(mixed.contains("*waves*"))
+        assertFalse(mixed.contains("[Notes for"))
+        assertFalse(mixed.contains("OOC"))
+    }
+
+    @Test
+    fun detectsShortAndAmbiguousReplies() {
+        assertTrue(builder.isShortOrAmbiguousReply("okay"))
+        assertTrue(builder.isShortOrAmbiguousReply("OK"))
+        assertTrue(builder.isShortOrAmbiguousReply("mmh"))
+        assertTrue(builder.isShortOrAmbiguousReply("*asiente*"))
+        assertTrue(builder.isShortOrAmbiguousReply("jajaja"))
+        assertTrue(builder.isShortOrAmbiguousReply("sí"))
+        assertTrue(builder.isShortOrAmbiguousReply("de acuerdo"))
+        assertTrue(builder.isShortOrAmbiguousReply("..."))
+        assertTrue(builder.isShortOrAmbiguousReply("Carlos: okay"))
+        assertFalse(
+            builder.isShortOrAmbiguousReply(
+                "Let's go to the kitchen and hide the letter behind the flour like you said.",
+            ),
+        )
+        assertFalse(
+            builder.isShortOrAmbiguousReply(
+                "I want to talk about what happened at the harbour yesterday instead.",
+            ),
+        )
+    }
+
+    @Test
+    fun shortReplyAnchorCueQuotesLastAssistantBeat() {
+        val cue = builder.buildShortReplyAnchorCue(
+            characterName = "Ganyu",
+            userName = "Carlos",
+            lastAssistantReply = "Should we hide the letter behind the flour?",
+        )
+        assertTrue(cue.contains("short acknowledgment"))
+        assertTrue(cue.contains("immediately previous message"))
+        assertTrue(cue.contains("They are reacting to:"))
+        assertTrue(cue.contains("Should we hide the letter behind the flour?"))
+        assertTrue(cue.contains("do not reopen an older topic"))
+    }
+
+    @Test
+    fun anchorSnippetPrefersLastSentence() {
+        val long = "They walked in silence. The harbour lights flickered. " +
+            "Should we hide the letter behind the flour?"
+        val snippet = builder.anchorSnippet(long, maxChars = 160)
+        assertTrue(snippet.contains("hide the letter"))
+        assertFalse(snippet.startsWith("They walked"))
+    }
+
+    @Test
+    fun buildIncludesShortReplyAnchorForOkay() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity(
+                "1",
+                "c",
+                MessageRole.ASSISTANT,
+                "Should we hide the letter behind the flour?",
+            ),
+            MessageEntity("2", "c", MessageRole.USER, "okay"),
+        )
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 512,
+        )
+        val joined = messages.joinToString("\n") { it.content }
+        assertTrue(joined.contains("short acknowledgment"))
+        assertTrue(joined.contains("They are reacting to:"))
+        assertTrue(joined.contains("hide the letter behind the flour"))
+    }
+
+    @Test
+    fun buildOmitsShortReplyAnchorForLongUserMessage() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity(
+                "1",
+                "c",
+                MessageRole.ASSISTANT,
+                "Should we hide the letter behind the flour?",
+            ),
+            MessageEntity(
+                "2",
+                "c",
+                MessageRole.USER,
+                "Actually, let's go back to the harbour and talk about the letter later.",
+            ),
+        )
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 512,
+        )
+        val joined = messages.joinToString("\n") { it.content }
+        assertFalse(joined.contains("short acknowledgment"))
+        assertFalse(joined.contains("They are reacting to:"))
+    }
+
+    @Test
+    fun buildOmitsShortReplyAnchorInContinueMode() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity("1", "c", MessageRole.USER, "Hi"),
+            MessageEntity(
+                "2",
+                "c",
+                MessageRole.ASSISTANT,
+                "Should we hide the letter behind the flour?",
+            ),
+        )
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 512,
+            continueMode = true,
+        )
+        val joined = messages.joinToString("\n") { it.content }
+        assertFalse(joined.contains("short acknowledgment"))
+        assertTrue(joined.contains("KEEP TALKING") || joined.contains("Keep talking"))
+    }
+
+    @Test
     fun recentWindowIsNeverSoftTrimmedAway() {
         val history = (1..40).map { index ->
             MessageEntity(

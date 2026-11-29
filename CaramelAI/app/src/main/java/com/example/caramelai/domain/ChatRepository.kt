@@ -680,31 +680,46 @@ class ChatRepository(
 
     /**
      * Tiny third-person beat for the fold cut. Returns null if the model fails,
-     * truncates, or emits labeled dialogue (which must never be persisted).
+     * truncates, emits labeled dialogue, or does not overlap the source beat.
      */
     private suspend fun summarizePresentBeat(
         settings: AppSettings,
         closingBeat: String,
     ): String? {
         if (closingBeat.isBlank()) return null
+        val first = runPresentBeatCompletion(settings, closingBeat, strict = false) ?: return null
+        if (SummaryText.presentOverlapsBeat(first, closingBeat)) return first
+        val retry = runPresentBeatCompletion(settings, closingBeat, strict = true) ?: return null
+        return retry.takeIf { SummaryText.presentOverlapsBeat(it, closingBeat) }
+    }
+
+    private suspend fun runPresentBeatCompletion(
+        settings: AppSettings,
+        closingBeat: String,
+        strict: Boolean,
+    ): String? {
         val prompt = buildString {
             appendLine("Write ONLY 2–4 sentences of third-person past-tense story memory.")
-            appendLine("Cover who is where, what just happened, and what is still open.")
+            appendLine("State concrete facts: who is where, what just happened, what is still open.")
+            appendLine("Reuse key names, places, and objects from the beats below.")
+            if (strict) {
+                appendLine("STRICT: every sentence must reflect those beats — no generic filler.")
+            }
             appendLine("No dialogue, no speaker labels, no quotes, no markdown.")
             appendLine("Finish every sentence.")
             appendLine()
             appendLine("Latest beats to paraphrase:")
             appendLine(closingBeat.trim())
             appendLine()
-            appendLine("Current situation:")
+            appendLine("${SummaryText.PRESENT_MARKER}")
         }
-        val result = runSummaryCompletion(settings, prompt, maxTokens = 150) ?: return null
+        val result = runSummaryCompletion(settings, prompt, maxTokens = 200) ?: return null
         if (result.finishReason.equals("length", ignoreCase = true)) return null
-        val text = result.text.trim()
+        var text = result.text.trim()
+        text = text.removePrefix(SummaryText.PRESENT_MARKER).trim()
+        text = text.removePrefix(SummaryText.LEGACY_PRESENT_MARKER).trim()
         if (text.isBlank() || SummaryText.looksLikeDialogue(text)) return null
-        // Drop accidental marker echo from the model.
-        return text.removePrefix(SummaryText.PRESENT_MARKER).trim()
-            .takeIf { it.isNotBlank() && !SummaryText.looksLikeDialogue(it) }
+        return text
     }
 
     private suspend fun summarizeDropped(
@@ -763,42 +778,40 @@ class ChatRepository(
         closingBeat: String = "",
     ): String = buildString {
         appendLine("You are a concise story memory writer for a roleplay chat.")
-        appendLine("Write ONE updated summary in third person, past tense. No quoted dialogue.")
-        appendLine("Brief background first, then end on the CURRENT situation from the NEW events.")
-        appendLine("The FINAL 2–4 sentences MUST say who is where, what just happened, and what is open.")
-        appendLine("Keep names, relationships, locations, promises still relevant now.")
+        appendLine("Write ONE BACKGROUND-ONLY summary in third person, past tense. No quoted dialogue.")
+        appendLine("Keep names, relationships, locations, promises, and facts still relevant.")
+        appendLine("Fold NEW events into the background timeline — do NOT close on the live scene.")
+        appendLine("A separate step writes the beat at the memory cut; leave that out here.")
         appendLine("Aim for at most $wordLimit words. Finish every sentence.")
         appendLine()
-        // Previous first so NEW events sit closest to generation (less background bias).
         if (previousSummary.isNotBlank()) {
             appendLine("Previous summary (background only — shorten or drop stale parts):")
             appendLine(previousSummary.trim())
             appendLine()
         }
-        appendLine("NEW events (newest last — the summary MUST end on the latest of these):")
+        appendLine("NEW events to fold into background (newest last):")
         appendLine(transcript.trim())
         appendLine()
         if (closingBeat.isNotBlank()) {
-            appendLine("Latest beats to cover in the FINAL sentences (paraphrase, do not quote as chat):")
+            appendLine("Note (do not write the cut beat yourself — another step will):")
             appendLine(closingBeat.trim())
             appendLine()
         }
-        appendLine("Updated summary:")
+        appendLine("Updated background summary:")
     }
 
     private suspend fun condenseSummary(settings: AppSettings, summary: String): String? {
         val prompt = buildString {
-            appendLine("Condense this roleplay story summary.")
-            appendLine("Keep names, relationships, locations, promises, and current plot beats.")
+            appendLine("Condense this roleplay BACKGROUND summary.")
+            appendLine("Keep names, relationships, locations, promises, and plot facts.")
             appendLine("If you must shorten, drop the OLDEST background first.")
-            appendLine("Never drop the CURRENT situation — the last sentences must stay.")
-            appendLine("End on the current situation. Write in third person, past tense.")
-            appendLine("Finish every sentence. No dialogue.")
+            appendLine("Do not invent a new live-scene ending — background only.")
+            appendLine("Write in third person, past tense. Finish every sentence. No dialogue.")
             appendLine("Aim for at most 150 words.")
             appendLine()
             appendLine(summary.trim())
             appendLine()
-            appendLine("Condensed summary:")
+            appendLine("Condensed background:")
         }
         val result = runSummaryCompletion(settings, prompt, maxTokens = 500) ?: return null
         if (result.finishReason.equals("length", ignoreCase = true)) return null
@@ -888,7 +901,8 @@ class ChatRepository(
     private suspend fun sanitizeAssistantOutput(conversationId: String, content: String): String {
         val conversation = conversationDao.getById(conversationId) ?: return content
         val character = characterRepository.getById(conversation.characterId) ?: return content
-        return promptBuilder.stripSpeakerPrefix(character.name, content)
+        val withoutSpeaker = promptBuilder.stripSpeakerPrefix(character.name, content)
+        return promptBuilder.stripLeakedOoc(withoutSpeaker)
     }
 
     private suspend fun deleteMessagesFrom(messages: List<MessageEntity>, fromIndex: Int) {

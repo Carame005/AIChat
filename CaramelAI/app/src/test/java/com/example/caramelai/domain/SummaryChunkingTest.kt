@@ -161,6 +161,24 @@ class SummaryChunkingTest {
     }
 
     @Test
+    fun closingBeatClipsLongMessagesFromTheTail() {
+        val head = "OPENING_MARKER_SHOULD_DROP " + "pad ".repeat(80)
+        val tail = "ENDING_MARKER_MUST_KEEP kitchen letter flour"
+        val dropped = listOf(
+            MessageEntity("1", "c", MessageRole.USER, head + tail),
+        )
+        val beat = SummaryText.closingBeatFromDropped(
+            dropped = dropped,
+            userName = "Carlos",
+            characterName = "Ganyu",
+            maxMessages = 1,
+            maxCharsPerMessage = 80,
+        )
+        assertTrue(beat.contains("ENDING_MARKER_MUST_KEEP") || beat.contains("kitchen"))
+        assertFalse(beat.contains("OPENING_MARKER_SHOULD_DROP"))
+    }
+
+    @Test
     fun ensurePresentClosingAppendsAndReplacesPriorPresent() {
         val first = SummaryText.ensurePresentClosing(
             summary = "They met at the harbour.",
@@ -243,5 +261,59 @@ class SummaryChunkingTest {
         )
         assertFalse(result.contains(SummaryText.PRESENT_MARKER))
         assertTrue(result.contains("harbour"))
+    }
+
+    @Test
+    fun presentMarkerIsAtMemoryCutNotCurrentSituation() {
+        assertEquals("At memory cut:", SummaryText.PRESENT_MARKER)
+        val written = SummaryText.ensurePresentClosing(
+            summary = "They met at the harbour.",
+            present = "They argued in the kitchen.",
+        )
+        assertTrue(written.contains(SummaryText.PRESENT_MARKER))
+        assertFalse(written.contains(SummaryText.LEGACY_PRESENT_MARKER))
+    }
+
+    @Test
+    fun legacyPresentMarkerIsReadAndRewritten() {
+        val legacy = buildString {
+            appendLine("They met at the harbour.")
+            appendLine()
+            appendLine(SummaryText.LEGACY_PRESENT_MARKER)
+            append("They argued in the kitchen about the letter.")
+        }
+        assertEquals(
+            "They argued in the kitchen about the letter.",
+            SummaryText.extractPresentClosing(legacy),
+        )
+        assertEquals("They met at the harbour.", SummaryText.stripPresentClosing(legacy))
+
+        val migrated = SummaryText.ensurePresentClosing(
+            summary = legacy,
+            present = "She hid the letter behind the flour.",
+        )
+        assertTrue(migrated.contains(SummaryText.PRESENT_MARKER))
+        assertFalse(migrated.contains(SummaryText.LEGACY_PRESENT_MARKER))
+        assertEquals(
+            "She hid the letter behind the flour.",
+            SummaryText.extractPresentClosing(migrated),
+        )
+    }
+
+    @Test
+    fun presentOverlapsBeatRequiresSharedContentWord() {
+        val beat = "Carlos: We are in the kitchen\nGanyu: I hide the letter behind the flour"
+        assertTrue(
+            SummaryText.presentOverlapsBeat(
+                present = "They argued in the kitchen about the letter.",
+                beat = beat,
+            ),
+        )
+        assertFalse(
+            SummaryText.presentOverlapsBeat(
+                present = "Someone waited somewhere for something vague.",
+                beat = beat,
+            ),
+        )
     }
 }

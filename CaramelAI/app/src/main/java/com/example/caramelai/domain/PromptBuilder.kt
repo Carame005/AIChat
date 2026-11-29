@@ -110,6 +110,23 @@ class PromptBuilder {
         }
 
         val actionNotes = mutableListOf<String>()
+        val lastVisible = visibleHistory.lastOrNull()
+        val lastAssistantContent = visibleHistory
+            .asReversed()
+            .firstOrNull { it.role == MessageRole.ASSISTANT }
+            ?.content
+            .orEmpty()
+        if (!continuing &&
+            lastVisible?.role == MessageRole.USER &&
+            isShortOrAmbiguousReply(lastVisible.content) &&
+            lastAssistantContent.isNotBlank()
+        ) {
+            actionNotes += buildShortReplyAnchorCue(
+                characterName = character.name,
+                userName = userName,
+                lastAssistantReply = lastAssistantContent,
+            )
+        }
         if (continuing) {
             actionNotes += buildContinueCue(
                 characterName = character.name,
@@ -560,14 +577,16 @@ class PromptBuilder {
                 append(openings.joinToString(", ") { "\"$it\"" })
                 append(". Start differently. ")
             }
-            append("Do not summarize the chat or repeat large parts of your last reply.)")
+            append("Do not summarize the chat or repeat large parts of your last reply. ")
+            append("Never write OOC notes, self-critique, or [Notes] blocks in your reply.)")
         }
     }
 
     fun buildTurnNote(characterName: String, userName: String): String =
         "(OOC: Continue as $characterName, reacting to $userName's last message. " +
             "$characterName makes their own choices and acts on them; " +
-            "only $userName's own words and actions are off-limits.)"
+            "only $userName's own words and actions are off-limits. " +
+            "Output only in-character text — never (OOC:...) or Notes.)"
 
     /** Standing note used instead of [buildTurnNote] when Continue follows an assistant turn. */
     fun buildContinueTurnNote(characterName: String, userName: String): String =
@@ -575,6 +594,137 @@ class PromptBuilder {
             "Do not re-answer an older $userName line. " +
             "$characterName makes their own choices and acts on them; " +
             "only $userName's own words and actions are off-limits.)"
+
+    /**
+     * True when [content] looks like a short acknowledgment / onomatopoeia / gesture
+     * that needs an explicit anchor to the previous assistant turn.
+     */
+    fun isShortOrAmbiguousReply(content: String): Boolean {
+        val normalized = normalizeShortReply(content)
+        if (normalized.isEmpty()) return false
+        val words = normalized.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val shortEnough = normalized.length <= SHORT_REPLY_MAX_CHARS ||
+            words.size <= SHORT_REPLY_MAX_WORDS
+        if (!shortEnough) return false
+        if (matchesAckLexicon(normalized)) return true
+        if (isShortAsteriskAction(normalized)) return true
+        if (isMostlyReactionNoise(normalized)) return true
+        return false
+    }
+
+    /**
+     * OOC cue: treat a short user ack/reaction as referring to the last assistant message.
+     */
+    fun buildShortReplyAnchorCue(
+        characterName: String,
+        userName: String,
+        lastAssistantReply: String,
+    ): String {
+        val snippet = anchorSnippet(lastAssistantReply)
+        return buildString {
+            append("(OOC: $userName's last message is a short acknowledgment or reaction ")
+            append("(okay, onomatopoeia, laugh, gesture). ")
+            append("Treat it as responding to YOUR immediately previous message — ")
+            append("especially any offer, question, or suggested action. ")
+            append("Stay on that beat; do not reopen an older topic or invent a new scene.")
+            if (snippet.isNotEmpty()) {
+                append(" They are reacting to: \"$snippet\".")
+            }
+            append(')')
+        }
+    }
+
+    /** Clip of [reply] for short-reply anchoring (prefer last complete sentence). */
+    fun anchorSnippet(reply: String, maxChars: Int = SHORT_REPLY_ANCHOR_MAX_CHARS): String {
+        val flat = reply
+            .trim()
+            .replace(Regex("[\\r\\n]+"), " ")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+        if (flat.isEmpty()) return ""
+        val sentenceEnds = flat.mapIndexedNotNull { index, ch ->
+            if (ch == '.' || ch == '!' || ch == '?' || ch == '…') index else null
+        }
+        // Prefer a trailing question (offers / asks), then the last complete sentence.
+        fun sentenceAt(end: Int): String {
+            val start = (sentenceEnds.lastOrNull { it < end } ?: -1) + 1
+            return flat.substring(start, end + 1).trim()
+        }
+        for (end in sentenceEnds.asReversed()) {
+            if (flat[end] != '?') continue
+            val sentence = sentenceAt(end)
+            if (sentence.length in 1..maxChars) return sentence
+        }
+        for (end in sentenceEnds.asReversed()) {
+            val sentence = sentenceAt(end)
+            if (sentence.length in 1..maxChars) return sentence
+        }
+        if (flat.length <= maxChars) return flat
+        return flat.takeLast(maxChars).trimStart().let { tail ->
+            val space = tail.indexOf(' ')
+            if (space in 1..20) tail.substring(space + 1) else tail
+        }
+    }
+
+    private fun normalizeShortReply(content: String): String {
+        var text = content.trim()
+        if (text.isEmpty()) return ""
+        // Drop a leading "Name:" label if the stored turn already had one.
+        val colon = text.indexOf(':')
+        if (colon in 1..40) {
+            val maybeName = text.substring(0, colon).trim()
+            if (maybeName.isNotEmpty() &&
+                maybeName.all { it.isLetter() || it.isWhitespace() || it == '\'' || it == '-' } &&
+                maybeName.split(Regex("\\s+")).size <= 4
+            ) {
+                text = text.substring(colon + 1).trim()
+            }
+        }
+        return text
+    }
+
+    private fun matchesAckLexicon(normalized: String): Boolean {
+        val lower = normalized.lowercase()
+        // Whole-message match against multi-word and single-token acks.
+        for (phrase in ACK_PHRASES) {
+            if (lower == phrase || lower.removeSurrounding("*") == phrase) return true
+        }
+        val tokens = lower
+            .split(Regex("[\\s,.;!?…\"'“”]+"))
+            .map { it.trim('*').trim() }
+            .filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return false
+        // Every token is an ack/laugh token (allows "okay okay", "sí sí", "jaja ok").
+        return tokens.all { token ->
+            token in ACK_TOKENS ||
+                token.matches(LAUGH_TOKEN) ||
+                token.matches(HUM_TOKEN) ||
+                token == "..." ||
+                token == "…"
+        }
+    }
+
+    private fun isShortAsteriskAction(normalized: String): Boolean {
+        val trimmed = normalized.trim()
+        if (!trimmed.startsWith('*') || !trimmed.endsWith('*')) return false
+        if (trimmed.length > SHORT_REPLY_MAX_CHARS) return false
+        val inner = trimmed.trim('*').trim()
+        if (inner.isEmpty() || inner.length > 40) return false
+        // Single short *action* / *gesture* beat, not a long narrated paragraph.
+        return !inner.contains('\n') && inner.split(Regex("\\s+")).size <= SHORT_REPLY_MAX_WORDS
+    }
+
+    private fun isMostlyReactionNoise(normalized: String): Boolean {
+        val letters = normalized.count { it.isLetter() }
+        if (letters == 0) {
+            // Pure punctuation / emoji / ellipsis.
+            return normalized.any { !it.isWhitespace() }
+        }
+        val contentLetters = normalized.filter { it.isLetter() }.lowercase()
+        // Only onomatopoeia / hum runs — not short real words like "Hi!" or "Sure".
+        return contentLetters.matches(LAUGH_LETTER_RUN) ||
+            contentLetters.matches(HUM_LETTER_RUN)
+    }
 
     fun openingPhrase(text: String, maxWords: Int = 5): String {
         val cleaned = text
@@ -664,6 +814,87 @@ class PromptBuilder {
     }
 
     /**
+     * Removes leaked prompt meta the model sometimes echoes: `(OOC:...)`,
+     * `[Notes for ...]` blocks, and similar self-critique tails.
+     */
+    fun stripLeakedOoc(content: String): String {
+        if (content.isEmpty()) return content
+        var result = content
+        result = stripBracketNotesBlocks(result)
+        result = stripParentheticalOocBlocks(result)
+        // Bare "OOC:" line without wrapping parens.
+        result = result.replace(BARE_OOC_LINE, "")
+        return result.trimEnd().trimEnd('\n').trimEnd()
+    }
+
+    private fun stripParentheticalOocBlocks(text: String): String {
+        val marker = "(ooc"
+        var result = text
+        var searchFrom = 0
+        while (true) {
+            val lower = result.lowercase()
+            val idx = lower.indexOf(marker, searchFrom)
+            if (idx < 0) break
+            // Require "(OOC" or "(OOC:" — avoid eating "(oocyte" etc.
+            val after = idx + marker.length
+            if (after < result.length) {
+                val ch = result[after]
+                if (ch != ':' && ch != ' ' && ch != '\n' && ch != '\t') {
+                    searchFrom = after
+                    continue
+                }
+            }
+            val close = findBalancedCloseParen(result, idx)
+            if (close < 0) {
+                // Unclosed leak: drop from marker to end.
+                result = result.substring(0, idx).trimEnd()
+                break
+            }
+            val before = result.substring(0, idx).trimEnd()
+            val afterBlock = result.substring(close + 1).trimStart()
+            result = if (before.isEmpty()) {
+                afterBlock
+            } else if (afterBlock.isEmpty()) {
+                before
+            } else {
+                before + "\n\n" + afterBlock
+            }
+            searchFrom = 0
+        }
+        return result
+    }
+
+    private fun stripBracketNotesBlocks(text: String): String {
+        var result = text
+        val pattern = NOTES_BLOCK
+        while (true) {
+            val match = pattern.find(result) ?: break
+            val before = result.substring(0, match.range.first).trimEnd()
+            val after = result.substring(match.range.last + 1).trimStart()
+            result = when {
+                before.isEmpty() -> after
+                after.isEmpty() -> before
+                else -> before + "\n\n" + after
+            }
+        }
+        return result
+    }
+
+    private fun findBalancedCloseParen(text: String, openIndex: Int): Int {
+        var depth = 0
+        for (i in openIndex until text.length) {
+            when (text[i]) {
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0) return i
+                }
+            }
+        }
+        return -1
+    }
+
+    /**
      * Makes history safe for llama-server --jinja with Mistral-style templates:
      * - merge consecutive same-role turns
      * - ensure the first turn after system is user
@@ -746,6 +977,7 @@ class PromptBuilder {
             appendLine("- Reply only as ${character.name}; do not write $userName's dialogue, actions, or decisions.")
             appendLine("- ${character.name} drives the scene and ends replies on their own action or line, not by handing the decision back to $userName.")
             appendLine("- Do not summarize the chat or repeat large parts of your last reply.")
+            appendLine("- Never write (OOC:...), [Notes ...], or self-critique about how you wrote the reply.")
             appendLine()
             appendLine("Roleplay formatting:")
             appendLine("- Put ALL actions and narration in *asterisks* (italic). Plain narration without asterisks is wrong.")
@@ -765,8 +997,8 @@ class PromptBuilder {
                 appendLine("Story so far:")
                 appendLine("(BACKGROUND only — third-person memory, not the live exchange.)")
                 appendLine(
-                    "(If a \"${SummaryText.PRESENT_MARKER}\" block appears, it is the last " +
-                        "memorized beat at the memory cut — still background. " +
+                    "(If an \"${SummaryText.PRESENT_MARKER}\" block appears, it is the last " +
+                        "memorized beat at the memory cut — still background, not the live scene. " +
                         "The labeled chat turns below are the live present.)",
                 )
                 appendLine(cleanSummary.trim())
@@ -823,6 +1055,10 @@ class PromptBuilder {
         /** After a cut exists, wait until the live thread is this long before refolding. */
         const val MIN_MESSAGES_AFTER_CUT_BEFORE_REFOLD = 16
 
+        const val SHORT_REPLY_MAX_CHARS = 48
+        const val SHORT_REPLY_MAX_WORDS = 6
+        const val SHORT_REPLY_ANCHOR_MAX_CHARS = 160
+
         private val COMPLETE_ENDINGS = setOf('.', '!', '?', '…', '"', '\u201d', '*')
         private const val MAX_AVOID_VARIANTS = 3
         private const val MAX_AVOID_CHARS_PER_VARIANT = 300
@@ -832,5 +1068,32 @@ class PromptBuilder {
         private const val MIN_CONTINUE_RESTART_CHARS = 24
         private const val EXAMPLE_DIALOGUE_MESSAGE_LIMIT = 6
         private const val MIN_HISTORY_BUDGET = 64
+
+        private val ACK_PHRASES = setOf(
+            "ok", "okay", "k", "kk", "yes", "yep", "yeah", "yup",
+            "sí", "si", "vale", "vamos", "dale", "claro", "de acuerdo",
+            "mmh", "mmm", "mm", "mhm", "ahh", "aha", "ah", "oh",
+            "jajaja", "jaja", "jeje", "haha", "hahaha", "lol", "lmao",
+            "...", "…",
+        )
+        private val ACK_TOKENS = setOf(
+            "ok", "okay", "k", "kk", "yes", "yep", "yeah", "yup",
+            "sí", "si", "vale", "vamos", "dale", "claro",
+            "mmh", "mmm", "mm", "mhm", "ahh", "aha", "ah", "oh",
+            "jajaja", "jaja", "jeje", "haha", "hahaha", "lol", "lmao",
+            "acuerdo", // for "de acuerdo" tokenized
+        )
+        private val LAUGH_TOKEN = Regex("""^(ja)+$|^(je)+$|^(ha)+$|^(he)+$""")
+        private val HUM_TOKEN = Regex("""^m+h*$|^a+h+$|^o+h+$""")
+        private val LAUGH_LETTER_RUN = Regex("""^(ja)+$|^(je)+$|^(ha)+$|^(he)+$""")
+        private val HUM_LETTER_RUN = Regex("""^m+h*$|^a+h+$|^o+h+$""")
+        private val NOTES_BLOCK = Regex(
+            """\[Notes\s+for\s+[^\]]+\]""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val BARE_OOC_LINE = Regex(
+            """(?m)^\s*OOC\s*:.*$""",
+            RegexOption.IGNORE_CASE,
+        )
     }
 }
