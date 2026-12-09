@@ -95,8 +95,7 @@ class SummaryChunkingTest {
     @Test
     fun defaultChunkBudgetIsLargeForSingleShotFolds() {
         assertEquals(6000, SummaryChunker.DEFAULT_MAX_CHARS)
-        assertEquals(2500, SummaryText.MAX_SUMMARY_CHARS)
-        assertEquals(4500, SummaryText.SUMMARIZER_TRANSCRIPT_CHARS)
+        assertEquals(3500, SummaryText.MAX_SUMMARY_CHARS)
     }
 
     @Test
@@ -131,14 +130,22 @@ class SummaryChunkingTest {
     }
 
     @Test
-    fun mergeProvisionalDoesNotUseLiveLookingRecentLabel() {
-        val merged = SummaryText.mergeProvisionalSummary(
-            existing = "They already knew each other.",
-            pending = "Carlos: Hi\nGanyu: Hello",
-        )
-        assertTrue(merged.contains(SummaryText.OLDER_EVENTS_MARKER))
-        assertFalse(merged.contains(SummaryText.PENDING_EVENTS_MARKER))
-        assertTrue(merged.contains("MORE RECENT") || merged.contains("NOT the present"))
+    fun chunkerCoversEveryMessageAcrossChunks() {
+        // Regression: the tail-only fold silently dropped the start of long ranges
+        // while still advancing the cut past them.
+        val dropped = (1..40).map { index ->
+            MessageEntity(
+                id = "m$index",
+                conversationId = "c",
+                role = if (index % 2 == 1) MessageRole.USER else MessageRole.ASSISTANT,
+                content = "Beat number $index with enough words to fill the chunk budget.",
+            )
+        }
+        val chunks = SummaryChunker.chunk(dropped, "Carlos", "Ganyu", maxChars = 500)
+        assertTrue(chunks.size > 1)
+        // Every message appears exactly once, in order.
+        val flattened = chunks.flatten()
+        assertEquals(dropped.map { it.id }, flattened.map { it.id })
     }
 
     @Test

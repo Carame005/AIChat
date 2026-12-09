@@ -121,14 +121,18 @@ fun ChatScreen(
     }
     val specsCopiedMessage = stringResource(R.string.chat_specs_copied)
 
-    LaunchedEffect(messages.size, uiState.streamingText, uiState.isGenerating) {
-        val extra = when {
-            uiState.streamingText.isNotEmpty() -> 1
-            uiState.isGenerating -> 1
-            else -> 0
-        }
-        val total = messages.size + extra
+    // Animate only when a message is committed. During streaming the text changes
+    // every ~50 ms; animateScrollToItem started a fresh, uncancelled animation each
+    // frame, so use the instant scroll for that case.
+    LaunchedEffect(messages.size) {
+        val total = messages.size + if (uiState.isGenerating) 1 else 0
         if (total > 0) listState.animateScrollToItem(total - 1)
+    }
+    LaunchedEffect(uiState.streamingText) {
+        if (uiState.streamingText.isNotEmpty()) {
+            val total = messages.size + 1
+            if (total > 0) listState.scrollToItem(total - 1)
+        }
     }
 
     LaunchedEffect(viewModel) {
@@ -209,7 +213,15 @@ fun ChatScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(visibleMessages, key = { it.id }) { message ->
-                    val variants = MessageVariants.listOf(message)
+                    // Decoding the variants JSON per row on every recomposition was
+                    // O(n) JSON parsing each frame while streaming.
+                    val variants = remember(
+                        message.id,
+                        message.variantsJson,
+                        message.activeVariantIndex,
+                    ) {
+                        MessageVariants.listOf(message)
+                    }
                     val showVariantNav = !uiState.isGenerating &&
                         message.id == lastVisibleId &&
                         message.role == MessageRole.ASSISTANT &&
@@ -852,12 +864,22 @@ private fun MessageRow(
 ) {
     val isUser = message.role == MessageRole.USER
     val colors = LocalCaramelColors.current
-    val roleplayColors = RoleplayColors(
-        dialogue = colors.dialogue,
-        action = colors.action,
-        bold = MaterialTheme.colorScheme.onSurface,
-        normal = MaterialTheme.colorScheme.onSurface,
-    )
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    // Stable across recompositions so the remember below actually hits.
+    val roleplayColors = remember(colors, onSurface) {
+        RoleplayColors(
+            dialogue = colors.dialogue,
+            action = colors.action,
+            bold = onSurface,
+            normal = onSurface,
+        )
+    }
+    // Streaming re-emits uiState every 50 ms, which recomposes every visible row.
+    // Formatting the full text on each pass was quadratic over the conversation;
+    // cache it per (content, colors) instead.
+    val formatted = remember(message.content, roleplayColors) {
+        RoleplayFormatter.format(message.content, roleplayColors)
+    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
@@ -885,7 +907,7 @@ private fun MessageRow(
                     .padding(12.dp),
             ) {
                 Text(
-                    text = RoleplayFormatter.format(message.content, roleplayColors),
+                    text = formatted,
                     style = MaterialTheme.typography.bodyLarge,
                 )
             }

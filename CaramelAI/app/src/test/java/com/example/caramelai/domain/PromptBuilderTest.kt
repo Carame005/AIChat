@@ -51,12 +51,9 @@ class PromptBuilderTest {
             persona = null,
             userName = "Carlos",
             globalBehavior = "Lean into romantic tension.",
-            summary = "They met at the harbour.",
         )
         assertTrue(system.contains("USER PREFERENCES"))
         assertTrue(system.contains("Lean into romantic tension."))
-        // Story summary sits after preferences so the CURRENT situation is closer to live turns.
-        assertTrue(system.indexOf("Story so far:") > system.indexOf("USER PREFERENCES"))
     }
 
     @Test
@@ -96,21 +93,52 @@ class PromptBuilderTest {
     }
 
     @Test
-    fun includesSummaryAndPinnedMemory() {
+    fun systemPromptIsStaticAndExcludesMemory() {
         val character = CharacterEntity(id = "1", name = "Ganyu")
-        val system = builder.buildSystemPrompt(
+        val history = listOf(MessageEntity("1", "c", MessageRole.USER, "Hi"))
+        fun systemFor(summary: String, pinned: String) = builder.buildDetailed(
             character = character,
+            history = history,
             persona = null,
-            userName = "Carlos",
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 256,
+            summary = summary,
+            pinnedMemory = pinned,
+            softTargetRatio = 1.0f,
+        ).messages.first().content
+
+        val first = systemFor("They met at the harbour.", "Ganyu has a blue hairpin.")
+        val second = systemFor("A completely different memory.", "Nothing pinned.")
+        // Identical system prefix is what lets llama-server reuse the KV cache
+        // across folds; any memory text here would invalidate it every turn.
+        assertEquals(first, second)
+        assertFalse(first.contains("Story so far:"))
+        assertFalse(first.contains("KEY FACTS"))
+    }
+
+    @Test
+    fun memoryBlockCarriesSummaryAndPinnedFacts() {
+        val block = builder.buildMemoryBlock(
             summary = "They met at the harbour.",
             pinnedMemory = "Ganyu has a blue hairpin.",
         )
-        assertTrue(system.contains("Story so far:"))
-        assertTrue(system.contains("They met at the harbour."))
-        assertTrue(system.contains("KEY FACTS"))
-        assertTrue(system.contains("Ganyu has a blue hairpin."))
-        // Key facts must appear after the story summary so they are not buried.
-        assertTrue(system.indexOf("KEY FACTS") > system.indexOf("Story so far:"))
+        assertNotNull(block)
+        assertTrue(block!!.contains(PromptBuilder.MEMORY_BLOCK_HEADER))
+        assertTrue(block.contains("They met at the harbour."))
+        assertTrue(block.contains("Ganyu has a blue hairpin."))
+        assertTrue(block.contains("key facts"))
+        assertEquals(null, builder.buildMemoryBlock("", ""))
+    }
+
+    @Test
+    fun memoryBlockNeverContainsRawDialogue() {
+        val block = builder.buildMemoryBlock(
+            summary = "They met at the harbour.\nCarlos: Hide it\nGanyu: Okay",
+            pinnedMemory = "",
+        )
+        assertNotNull(block)
+        assertFalse(block!!.contains("Carlos: Hide it"))
     }
 
     @Test
@@ -228,7 +256,8 @@ class PromptBuilderTest {
         )
         // Same cut: no further hard overflow while history after cut still fits.
         assertEquals(null, second.newSummaryUpToMessageId)
-        assertTrue(second.messages.first().content.contains("Earlier events happened."))
+        assertTrue(second.messages.any { it.content.contains("Earlier events happened.") })
+        assertFalse(second.messages.first().content.contains("Earlier events happened."))
     }
 
     @Test
@@ -504,7 +533,7 @@ class PromptBuilderTest {
     }
 
     @Test
-    fun pinnedFactsAreNotDuplicatedOutsideSystem() {
+    fun pinnedFactsAppearOnceInMemoryTurn() {
         val character = CharacterEntity(id = "1", name = "Ganyu")
         val history = listOf(
             MessageEntity("1", "c", MessageRole.USER, "Hi"),
@@ -518,13 +547,12 @@ class PromptBuilderTest {
             maxTokens = 512,
             pinnedMemory = "They are in Kyoto.",
         )
-        assertTrue(messages.first().content.contains("KEY FACTS"))
-        assertTrue(messages.first().content.contains("They are in Kyoto."))
-        assertFalse(
-            messages.drop(1).any {
-                it.content.contains("KEY FACTS") || it.content.contains("They are in Kyoto.")
-            },
-        )
+        // Key facts live in the memory turn, not the static system prompt.
+        assertFalse(messages.first().content.contains("They are in Kyoto."))
+        val occurrences = messages.count { it.content.contains("They are in Kyoto.") }
+        assertEquals(1, occurrences)
+        val memoryTurn = messages.first { it.content.contains("They are in Kyoto.") }
+        assertTrue(memoryTurn.content.contains("key facts"))
     }
 
     @Test

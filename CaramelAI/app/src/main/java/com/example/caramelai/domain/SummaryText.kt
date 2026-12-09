@@ -5,10 +5,12 @@ import com.example.caramelai.data.db.MessageRole
 
 /** Pure helpers for summary text shaping (testable without Room). */
 object SummaryText {
-    const val MAX_SUMMARY_CHARS = 2500
+    /**
+     * Higher than the old 2500 so a fold does not immediately need an extra LLM
+     * condensation pass; [capPreferringCurrentSituation] trims deterministically.
+     */
+    const val MAX_SUMMARY_CHARS = 3500
     const val PENDING_TRANSCRIPT_CHARS = 2200
-    /** Max transcript chars sent to the summarizer (tail = newest dropped beats). */
-    const val SUMMARIZER_TRANSCRIPT_CHARS = 4500
 
     /** Persisted third-person beat at the fold cut (kept in DB / prompts). */
     const val PRESENT_MARKER = "At memory cut:"
@@ -92,6 +94,21 @@ object SummaryText {
             result = result.removeSuffix(notice).trimEnd()
         }
         return result
+    }
+
+    /**
+     * Removes any `Name: dialogue` lines left in stored memory. Old versions could
+     * persist a dialogue dump; those lines must never reach the prompt as if they
+     * were live turns.
+     */
+    fun stripDialogueLines(text: String): String {
+        if (text.isBlank()) return text
+        val lines = text.lines()
+        val kept = lines.filterNot { DIALOGUE_LINE.containsMatchIn(it.trim()) }
+        if (kept.size == lines.size) return text
+        return kept.joinToString("\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
     }
 
     /**
@@ -217,23 +234,6 @@ object SummaryText {
         }
         val joined = lines.joinToString("\n")
         return if (joined.length <= maxChars) joined else joined.takeLast(maxChars)
-    }
-
-    /**
-     * Transient prompt-only block. Must never be confused with the live exchange:
-     * the labeled chat turns after the system message are always more recent.
-     */
-    fun mergeProvisionalSummary(existing: String, pending: String): String {
-        val cleanExisting = stripEphemeralSections(existing)
-        if (pending.isBlank()) return cleanExisting
-        return buildString {
-            if (cleanExisting.isNotBlank()) {
-                appendLine(cleanExisting.trim())
-                appendLine()
-            }
-            appendLine(OLDER_EVENTS_MARKER)
-            append(pending.trim())
-        }.trim()
     }
 
     /**

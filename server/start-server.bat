@@ -38,8 +38,9 @@ set "API_KEY=caramel-local-key"
 set "LOG_DIR=%~dp0logs"
 set "LOG_FILE=%LOG_DIR%\llama-server.log"
 set "DIAG_FILE=%LOG_DIR%\preflight.log"
-REM 0 = quiet-ish; 1 = device/fit/offload; higher = very noisy
-set "LOG_VERBOSITY=1"
+REM 0 = quiet-ish; 1 = device/fit/offload; 2 = also logs prompt eval timings
+REM (use 2 to diagnose slow turns: compare "prompt eval time" early vs late in a chat)
+set "LOG_VERBOSITY=2"
 
 if not exist "%LLAMA_SERVER%" (
     echo ERROR: llama-server.exe not found at:

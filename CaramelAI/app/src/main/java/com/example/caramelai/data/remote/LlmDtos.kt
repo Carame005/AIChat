@@ -34,6 +34,8 @@ data class ChatCompletionRequest(
 
 @Serializable
 data class ServerPropsResponse(
+    /** llama-server divides -c by this when multiple slots run (-np). */
+    @SerialName("total_slots") val totalSlots: Int? = null,
     @SerialName("default_generation_settings")
     val defaultGenerationSettings: DefaultGenerationSettings? = null,
 )

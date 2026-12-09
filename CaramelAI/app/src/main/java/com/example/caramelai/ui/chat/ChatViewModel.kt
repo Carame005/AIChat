@@ -532,6 +532,9 @@ class ChatViewModel(
             flag
         }
         generationJob = viewModelScope.launch {
+            // Declared outside try: the finally block must still drain a fold queued
+            // before a later failure, otherwise the shadow cut would hide messages.
+            var foldQueued = false
             _uiState.update {
                 it.copy(
                     isGenerating = true,
@@ -554,7 +557,6 @@ class ChatViewModel(
                     ""
                 }
                 val effectiveCut = summaryCoordinator.effectiveCut(conversationId, snapshot)
-                val inFlightDropped = summaryCoordinator.pendingDropped(conversationId)
                 val plan = chatRepository.prepareStreamReply(
                     conversationId = conversationId,
                     settings = settings,
@@ -566,46 +568,24 @@ class ChatViewModel(
                     strengthenStyleNote = useStrongStyle,
                     continueRejectedOpening = continueRejectedOpening,
                     effectiveSummaryCut = effectiveCut,
-                    inFlightDropped = inFlightDropped,
-                    fold = { cid, foldSettings, charId, cutId, dropped ->
-                        summaryCoordinator.foldNow(cid, foldSettings, charId, cutId, dropped)
-                    },
-                    onSummarizing = { summarizing ->
-                        _uiState.update { it.copy(isSummarizing = summarizing) }
-                    },
                 )
-                // Register shadow cut + coalesce ASAP (before streaming) so a follow-up
-                // message cannot rediscover the same overflow while the fold LLM runs.
+                // Register shadow cut BEFORE streaming so a follow-up message cannot
+                // rediscover the same overflow, but defer the summarizer LLM until the
+                // reply is saved: with -np 2 --kv-unified a concurrent fold evicts the
+                // chat slot's KV cache and forces a full re-prefill next turn.
                 // Regenerating / revising must never advance the cut.
-                // Skip tiny overflows — prepareStreamReply already cleared those from the plan.
-                if (replaceMessageId == null) {
-                    val promptBuilder = PromptBuilder()
-                    val characterName = character.value?.name ?: "Character"
-                    val userName = activePersona.value?.name?.takeIf { it.isNotBlank() }
-                        ?: settings.userName
-                    val pending = promptBuilder.pendingSummaryWork(
-                        history = snapshot,
-                        currentCut = effectiveCut,
-                        proposedCut = plan.newSummaryUpToMessageId,
+                if (replaceMessageId == null &&
+                    plan.newSummaryUpToMessageId != null &&
+                    plan.droppedForSummary.isNotEmpty()
+                ) {
+                    summaryCoordinator.register(
+                        conversationId = conversationId,
+                        settings = settings,
+                        characterId = characterId,
+                        cutId = plan.newSummaryUpToMessageId,
                         dropped = plan.droppedForSummary,
                     )
-                    if (pending.hasWork &&
-                        promptBuilder.shouldAdvanceSummaryCut(
-                            history = snapshot,
-                            currentCut = effectiveCut,
-                            dropped = pending.dropped,
-                            userName = userName,
-                            characterName = characterName,
-                        )
-                    ) {
-                        summaryCoordinator.schedule(
-                            conversationId = conversationId,
-                            settings = settings,
-                            characterId = characterId,
-                            cutId = pending.cutId,
-                            dropped = pending.dropped,
-                        )
-                    }
+                    foldQueued = true
                 }
                 val buffer = StringBuilder()
                 var finishReason: String? = null
@@ -697,6 +677,11 @@ class ChatViewModel(
             } catch (t: Throwable) {
                 _events.emit(ChatEvent.Error(t.message ?: "Generation failed"))
             } finally {
+                // Must run even when generation failed: an un-drained shadow cut would
+                // keep hiding messages from the prompt without ever summarizing them.
+                if (foldQueued) {
+                    summaryCoordinator.startDraining(conversationId)
+                }
                 if (generationJob === this.coroutineContext[Job]) {
                     pendingAppendToMessageId = null
                     pendingReplaceMessageId = null

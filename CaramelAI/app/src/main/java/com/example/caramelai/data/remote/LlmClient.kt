@@ -100,9 +100,12 @@ class LlmClient(
         val base = normalizeBaseUrl(baseUrl).getOrElse { return Result.failure(it) }
         val url = "$base/props"
         return getJson(url, apiKey, healthClient).mapCatching { body ->
-            json.decodeFromString(ServerPropsResponse.serializer(), body)
-                .defaultGenerationSettings?.nCtx
-                ?: error("n_ctx missing in /props")
+            // With --kv-unified every slot reports the full n_ctx (verified via
+            // /slots: both slots return 12288), so use it directly. The router
+            // reports n_ctx=0 before a model is loaded — ignore that.
+            val props = json.decodeFromString(ServerPropsResponse.serializer(), body)
+            props.defaultGenerationSettings?.nCtx?.takeIf { it > 0 }
+                ?: error("n_ctx not available in /props")
         }
     }
 

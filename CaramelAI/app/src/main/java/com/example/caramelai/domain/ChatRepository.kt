@@ -14,8 +14,10 @@ import com.example.caramelai.data.remote.ChatStreamEvent
 import com.example.caramelai.data.remote.GenerationParams
 import com.example.caramelai.data.remote.LlmClient
 import com.example.caramelai.data.settings.AppSettings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class ChatRepository(
@@ -358,150 +360,77 @@ class ChatRepository(
          * rediscover the same overflow.
          */
         effectiveSummaryCut: String? = null,
-        /** Drops already queued for fold — kept visible via provisional summary text. */
-        inFlightDropped: List<MessageEntity> = emptyList(),
-        fold: (suspend (
-            conversationId: String,
-            settings: AppSettings,
-            characterId: String,
-            cutId: String?,
-            dropped: List<MessageEntity>,
-        ) -> Boolean)? = null,
-        onSummarizing: ((Boolean) -> Unit)? = null,
-    ): StreamReplyPlan {
+    ): StreamReplyPlan = withContext(Dispatchers.Default) {
         val character = characterRepository.getById(characterId)
             ?: error("Character not found")
-        val persona = resolvePersona(
-            conversationDao.getById(conversationId)?.personaId,
-            settings,
-        )
+        val conversation = conversationDao.getById(conversationId)
+        val persona = resolvePersona(conversation?.personaId, settings)
         val userName = persona?.name?.takeIf { it.isNotBlank() } ?: settings.userName
         val history = messageDao.getByConversation(conversationId)
             .filter { excludeMessageId == null || it.id != excludeMessageId }
+        val positionById = promptBuilder.buildPositionIndex(history)
 
         // Hard overflow only (ratio 1.0) advances the summary cut. Soft-trim must not.
-        var conversation = conversationDao.getById(conversationId)
         val dbCut = conversation?.summaryUpToMessageId
         val cutForBuild = when {
             effectiveSummaryCut != null &&
-                promptBuilder.isCutAhead(history, dbCut, effectiveSummaryCut) ->
+                promptBuilder.isCutAhead(history, dbCut, effectiveSummaryCut, positionById) ->
                 effectiveSummaryCut
             else -> dbCut
         }
-        val hadSummary = !conversation?.summary.isNullOrBlank() ||
-            !dbCut.isNullOrBlank() ||
-            cutForBuild != null
         // Regen / revise-by-prompt discard the current reply; they must not advance
         // the summary cut (avoid-texts would otherwise shrink the budget and "count").
         val isRewrite = excludeMessageId != null
 
         fun resolveCut(latestDbCut: String?): String? = when {
             cutForBuild != null &&
-                promptBuilder.isCutAhead(history, latestDbCut, cutForBuild) -> cutForBuild
+                promptBuilder.isCutAhead(history, latestDbCut, cutForBuild, positionById) -> cutForBuild
             else -> latestDbCut
         }
 
-        fun summaryWithInFlight(base: String, latestDbCut: String?): String {
-            val activeCut = resolveCut(latestDbCut)
-            if (inFlightDropped.isEmpty() || activeCut == null || activeCut == latestDbCut) {
-                return base
-            }
-            val pending = SummaryText.compactPendingTranscript(
-                dropped = inFlightDropped,
-                userName = userName,
-                characterName = character.name,
-            )
-            return SummaryText.mergeProvisionalSummary(existing = base, pending = pending)
-        }
+        val built = promptBuilder.buildDetailed(
+            character = character,
+            history = history,
+            persona = persona,
+            fallbackUserName = settings.userName,
+            contextSize = settings.effectiveContextSize(),
+            maxTokens = settings.maxTokens,
+            continueMode = continueMode,
+            globalBehavior = settings.globalBehavior,
+            avoidTexts = avoidTexts,
+            revisionInstruction = revisionInstruction,
+            summary = conversation?.summary.orEmpty(),
+            pinnedMemory = conversation?.pinnedMemory.orEmpty(),
+            summaryUpToMessageId = resolveCut(dbCut),
+            strengthenStyleNote = strengthenStyleNote,
+            softTargetRatio = 1.0f,
+            continueRejectedOpening = continueRejectedOpening,
+        )
 
-        suspend fun rebuild(summaryOverride: String? = null): PromptBuildResult {
-            val conv = conversationDao.getById(conversationId)
-            conversation = conv
-            val latestDbCut = conv?.summaryUpToMessageId
-            val baseSummary = summaryOverride ?: conv?.summary.orEmpty()
-            return promptBuilder.buildDetailed(
-                character = character,
-                history = history,
-                persona = persona,
-                fallbackUserName = settings.userName,
-                contextSize = settings.effectiveContextSize(),
-                maxTokens = settings.maxTokens,
-                continueMode = continueMode,
-                globalBehavior = settings.globalBehavior,
-                avoidTexts = avoidTexts,
-                revisionInstruction = revisionInstruction,
-                summary = if (summaryOverride != null) {
-                    baseSummary
-                } else {
-                    summaryWithInFlight(baseSummary, latestDbCut)
-                },
-                pinnedMemory = conv?.pinnedMemory.orEmpty(),
-                summaryUpToMessageId = resolveCut(latestDbCut),
-                strengthenStyleNote = strengthenStyleNote,
-                softTargetRatio = 1.0f,
-                continueRejectedOpening = continueRejectedOpening,
-            )
-        }
-
-        var built: PromptBuildResult
-        if (isRewrite) {
-            built = rebuild().copy(
-                newSummaryUpToMessageId = null,
-                droppedForSummary = emptyList(),
+        // Hard overflow: fold in the background when warranted. The prompt keeps the
+        // persisted memory block; no raw transcript is injected anywhere.
+        val plan = if (isRewrite || built.droppedForSummary.isEmpty()) {
+            built.copy(
+                newSummaryUpToMessageId = if (isRewrite) null else built.newSummaryUpToMessageId,
+                droppedForSummary = if (isRewrite) emptyList() else built.droppedForSummary,
             )
         } else {
-            built = rebuild()
-
-            // Hard overflow: keep a bridge in the system prompt, fold in the background
-            // when warranted. Never block the reply on a sync summarizer (that made
-            // chats feel much slower than before).
-            if (built.droppedForSummary.isNotEmpty()) {
-                val dropSnapshot = built.droppedForSummary
-                val cutSnapshot = built.newSummaryUpToMessageId
-                val latestDbCut = conversationDao.getById(conversationId)?.summaryUpToMessageId
-                val shouldFold = promptBuilder.shouldAdvanceSummaryCut(
-                    history = history,
-                    currentCut = latestDbCut ?: cutForBuild,
-                    dropped = dropSnapshot,
-                    userName = userName,
-                    characterName = character.name,
+            val shouldFold = promptBuilder.shouldAdvanceSummaryCut(
+                history = history,
+                currentCut = dbCut ?: cutForBuild,
+                dropped = built.droppedForSummary,
+                userName = userName,
+                characterName = character.name,
+                positionById = positionById,
+            )
+            if (shouldFold) {
+                built
+            } else {
+                // Not folding yet — nothing to fold, but the cut must not move.
+                built.copy(
+                    newSummaryUpToMessageId = null,
+                    droppedForSummary = emptyList(),
                 )
-
-                suspend fun withBridgeProvisional(
-                    dropped: List<MessageEntity>,
-                ): PromptBuildResult {
-                    // Tail of dropped = closest to the live thread (what users notice).
-                    val bridge = if (dropped.size <= 10) {
-                        dropped
-                    } else {
-                        dropped.takeLast(10)
-                    }
-                    val pending = SummaryText.compactPendingTranscript(
-                        dropped = bridge,
-                        userName = userName,
-                        characterName = character.name,
-                    )
-                    val provisional = SummaryText.mergeProvisionalSummary(
-                        existing = conversationDao.getById(conversationId)?.summary.orEmpty(),
-                        pending = pending,
-                    )
-                    return rebuild(summaryOverride = provisional)
-                }
-
-                val bridged = withBridgeProvisional(dropSnapshot)
-                built = if (shouldFold) {
-                    // Schedule background fold; shadow cut + provisional cover the gap.
-                    bridged.copy(
-                        newSummaryUpToMessageId = cutSnapshot,
-                        droppedForSummary = dropSnapshot,
-                    )
-                } else {
-                    // Not folding yet — still keep the bridge so context is not erased.
-                    bridged.copy(
-                        newSummaryUpToMessageId = null,
-                        droppedForSummary = emptyList(),
-                    )
-                }
             }
         }
 
@@ -540,13 +469,13 @@ class ChatRepository(
             baseUrl = settings.baseUrl,
             apiKey = settings.apiKey,
             model = com.example.caramelai.data.remote.LlmModels.normalizeId(settings.modelId),
-            messages = built.messages,
+            messages = plan.messages,
             params = params,
         )
-        return StreamReplyPlan(
+        StreamReplyPlan(
             events = events,
-            newSummaryUpToMessageId = built.newSummaryUpToMessageId,
-            droppedForSummary = built.droppedForSummary,
+            newSummaryUpToMessageId = plan.newSummaryUpToMessageId,
+            droppedForSummary = plan.droppedForSummary,
         )
     }
 
@@ -630,10 +559,16 @@ class ChatRepository(
                 dropped = dropped,
                 closingBeat = closingBeat,
             ) ?: return false
-            val present = summarizePresentBeat(settings, closingBeat) ?: return false
-            val withPresent = SummaryText.ensurePresentClosing(folded, present)
-            // ensurePresentClosing drops dialogue-looking present; treat as fold failure.
-            if (SummaryText.extractPresentClosing(withPresent).isNullOrBlank()) return false
+            // A failed present micro-pass must not discard the background fold: that
+            // left the cut frozen and re-summarized the same range on every message.
+            // Do NOT fall back to the previous present beat — it describes the old cut
+            // and would misreport the current situation. The live turns carry the now.
+            val present = summarizePresentBeat(settings, closingBeat)
+            val withPresent = if (present.isNullOrBlank()) {
+                SummaryText.sanitize(folded)
+            } else {
+                SummaryText.ensurePresentClosing(folded, present)
+            }
             finalizeSummaryText(settings, withPresent)
         }
 
@@ -663,13 +598,12 @@ class ChatRepository(
         val present = SummaryText.extractPresentClosing(text)
         val body = SummaryText.stripPresentClosing(text)
         var result = SummaryText.sanitize(body)
-        if (result.length > SummaryText.MAX_SUMMARY_CHARS) {
+        // Deterministic capping handles the normal case; only pay for an extra LLM
+        // pass when the summary is far over budget. Previously this fired on every
+        // fold once the summary saturated, so fold cost grew with conversation age.
+        if (result.length > (SummaryText.MAX_SUMMARY_CHARS * 6) / 5) {
             val condensed = condenseSummary(settings, result)
-            result = if (condensed != null) {
-                SummaryText.sanitize(condensed)
-            } else {
-                SummaryText.sanitize(result)
-            }
+            if (condensed != null) result = SummaryText.sanitize(condensed)
         }
         return if (present.isNullOrBlank()) {
             result
@@ -730,22 +664,37 @@ class ChatRepository(
         dropped: List<MessageEntity>,
         closingBeat: String = "",
     ): String? {
-        // One LLM call, transcript = newest dropped beats (tail). Faster than multi-chunk
-        // folds and forces the summary to end on what was just before the live thread.
-        val transcript = SummaryText.compactPendingTranscript(
+        // Split the dropped range so every message is actually seen by the model.
+        // A single tail-only transcript silently lost the start of long folds while
+        // still advancing the cut past it — the "bot forgot the current situation" bug.
+        val chunks = SummaryChunker.chunk(
             dropped = dropped,
             userName = userName,
             characterName = characterName,
-            maxChars = SummaryText.SUMMARIZER_TRANSCRIPT_CHARS,
         )
-        if (transcript.isBlank()) return previousSummary.trim().takeIf { it.isNotBlank() }
-        return summarizeTranscript(
-            settings = settings,
-            previousSummary = previousSummary,
-            transcript = transcript,
-            closingBeat = closingBeat,
-            wordLimit = 220,
-        )
+        if (chunks.isEmpty()) {
+            return previousSummary.trim().takeIf { it.isNotBlank() }
+        }
+        var running = previousSummary
+        for ((index, chunk) in chunks.withIndex()) {
+            val transcript = SummaryText.compactPendingTranscript(
+                dropped = chunk,
+                userName = userName,
+                characterName = characterName,
+                maxChars = SummaryChunker.DEFAULT_MAX_CHARS,
+            )
+            if (transcript.isBlank()) continue
+            val isLast = index == chunks.lastIndex
+            running = summarizeTranscript(
+                settings = settings,
+                previousSummary = running,
+                transcript = transcript,
+                // The beat only closes the newest chunk (closest to the live thread).
+                closingBeat = if (isLast) closingBeat else "",
+                wordLimit = 220,
+            ) ?: return null
+        }
+        return running
     }
 
     private suspend fun summarizeTranscript(
@@ -818,41 +767,6 @@ class ChatRepository(
         return result.text
     }
 
-    /**
-     * Shrinks a bloated conversation summary in place so the live recent window
-     * can fit after a sync fold. Keeps the existing cut point.
-     */
-    private suspend fun tryCondenseConversationSummary(
-        conversationId: String,
-        settings: AppSettings,
-    ): Boolean {
-        val conversation = conversationDao.getById(conversationId) ?: return false
-        if (conversation.summary.isBlank()) return false
-        val expectedSummary = conversation.summary
-        val expectedCut = conversation.summaryUpToMessageId
-        val present = SummaryText.extractPresentClosing(conversation.summary)
-        val body = SummaryText.stripPresentClosing(conversation.summary)
-        val condensed = condenseSummary(settings, body) ?: return false
-        val sanitizedBody = SummaryText.sanitize(condensed)
-        val sanitized = if (present.isNullOrBlank()) {
-            sanitizedBody
-        } else {
-            SummaryText.ensurePresentClosing(sanitizedBody, present)
-        }
-        if (sanitized.isBlank() || sanitized.length >= conversation.summary.length) return false
-        val fresh = conversationDao.getById(conversationId) ?: return false
-        if (fresh.summary != expectedSummary || fresh.summaryUpToMessageId != expectedCut) {
-            return false
-        }
-        conversationDao.updateSummary(
-            id = conversationId,
-            summary = sanitized,
-            cutId = expectedCut,
-            updatedAt = System.currentTimeMillis(),
-        )
-        return true
-    }
-
     private suspend fun runSummaryCompletion(
         settings: AppSettings,
         prompt: String,
@@ -870,6 +784,9 @@ class ChatRepository(
             maxTokens = maxTokens,
             dryMultiplier = 0f,
             xtcProbability = 0f,
+            // Dedicated slot: measured that requesting the chat slot here serialized
+            // the next chat request behind the fold (42s → 83s). Slot 1 can run in
+            // parallel, so a fold never delays the user's next message.
             idSlot = LlmClient.SUMMARY_SLOT,
         )
         return llmClient.completeDetailed(

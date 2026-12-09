@@ -74,8 +74,6 @@ class PromptBuilder {
             persona = persona,
             userName = userName,
             globalBehavior = globalBehavior,
-            summary = summary,
-            pinnedMemory = pinnedMemory,
             includeExampleDialogue = includeExamples,
         )
         val systemTokens = estimateTokens(system)
@@ -144,8 +142,10 @@ class PromptBuilder {
         }
 
         val standingBlock = joinStandingNotes(character.name, standingNotes)
+        val memoryBlock = buildMemoryBlock(summary, pinnedMemory)
         val notesCost = estimateTokens(standingBlock) + 8 +
-            actionNotes.sumOf { estimateTokens(it) + 8 }
+            actionNotes.sumOf { estimateTokens(it) + 8 } +
+            (memoryBlock?.let { estimateTokens(it) + 8 } ?: 0)
         val historyBudget = (remainingAfterSystem - notesCost)
             .coerceAtLeast(MIN_HISTORY_BUDGET)
 
@@ -173,13 +173,31 @@ class PromptBuilder {
         // If history ends on assistant, notes must trail so the prompt still ends on user.
         val insertBeforeUser = lastUserIndex >= 0 &&
             visibleHistory.lastOrNull()?.role == MessageRole.USER
+        // Memory sits immediately before the standing notes: after all history so
+        // the KV prefix above stays reusable, but still inside the live window's tail.
+        val memoryDto = memoryBlock?.let {
+            ChatMessageDto(
+                role = MessageRole.USER,
+                content = applyPlaceholders(it, character.name, userName),
+            )
+        }
         if (insertBeforeUser) {
-            chatMessages.add(lastUserIndex, standingDto)
+            if (memoryDto != null) chatMessages.add(lastUserIndex, memoryDto)
+            chatMessages.add(lastUserIndex + if (memoryDto != null) 1 else 0, standingDto)
         } else {
+            if (memoryDto != null) chatMessages += memoryDto
             chatMessages += standingDto
         }
         for (note in actionNotes) {
             chatMessages += ChatMessageDto(role = MessageRole.USER, content = note)
+        }
+        if (selection.recentTruncated) {
+            // The live window had to be shortened; tell the model so it does not
+            // treat the clipped turn as complete context.
+            chatMessages += ChatMessageDto(
+                role = MessageRole.USER,
+                content = "(OOC: ${SummaryText.lengthOmitNotice()})",
+            )
         }
 
         val hasPriorContext = summary.isNotBlank() || !summaryUpToMessageId.isNullOrBlank()
@@ -203,13 +221,12 @@ class PromptBuilder {
         history: List<MessageEntity>,
         currentCut: String?,
         newCut: String?,
+        positionById: Map<String, Int> = buildPositionIndex(history),
     ): Boolean {
         if (newCut.isNullOrBlank()) return false
-        val newIndex = history.indexOfFirst { it.id == newCut }
-        if (newIndex < 0) return false
+        val newIndex = positionById[newCut] ?: return false
         if (currentCut.isNullOrBlank()) return true
-        val currentIndex = history.indexOfFirst { it.id == currentCut }
-        if (currentIndex < 0) return true
+        val currentIndex = positionById[currentCut] ?: return true
         return newIndex > currentIndex
     }
 
@@ -229,16 +246,22 @@ class PromptBuilder {
         currentCut: String?,
         proposedCut: String?,
         dropped: List<MessageEntity>,
+        positionById: Map<String, Int> = buildPositionIndex(history),
     ): PendingSummaryWork {
         if (dropped.isEmpty() && proposedCut.isNullOrBlank()) {
             return PendingSummaryWork(cutId = null, dropped = emptyList())
         }
-        val visibleIds = historyAfterCut(history, currentCut).map { it.id }.toSet()
+        val cutIndex = currentCut?.let { positionById[it] } ?: -1
+        val visibleIds = if (cutIndex < 0) {
+            history.mapTo(HashSet()) { it.id }
+        } else {
+            history.asSequence().drop(cutIndex + 1).mapTo(HashSet()) { it.id }
+        }
         val stillNeeded = dropped.filter { it.id in visibleIds }
         if (stillNeeded.isEmpty()) {
             return PendingSummaryWork(cutId = null, dropped = emptyList())
         }
-        if (proposedCut != null && !isCutAhead(history, currentCut, proposedCut)) {
+        if (proposedCut != null && !isCutAhead(history, currentCut, proposedCut, positionById)) {
             return PendingSummaryWork(cutId = null, dropped = emptyList())
         }
         return PendingSummaryWork(cutId = proposedCut, dropped = stillNeeded)
@@ -273,11 +296,20 @@ class PromptBuilder {
         dropped: List<MessageEntity>,
         userName: String,
         characterName: String,
+        positionById: Map<String, Int> = buildPositionIndex(history),
     ): Boolean {
         if (!isSignificantFold(dropped, userName, characterName)) return false
         if (currentCut.isNullOrBlank()) return true
-        val liveCount = historyAfterCut(history, currentCut)
-            .count { it.role != MessageRole.SYSTEM }
+        val cutIndex = positionById[currentCut] ?: -1
+        val liveCount = if (cutIndex < 0) {
+            history.count { it.role != MessageRole.SYSTEM }
+        } else {
+            var count = 0
+            for (index in cutIndex + 1 until history.size) {
+                if (history[index].role != MessageRole.SYSTEM) count++
+            }
+            count
+        }
         return liveCount >= MIN_MESSAGES_AFTER_CUT_BEFORE_REFOLD
     }
 
@@ -305,6 +337,7 @@ class PromptBuilder {
         userName: String,
         budget: Int,
         softTargetRatio: Float = HISTORY_SOFT_TARGET_RATIO,
+        positionById: Map<String, Int> = buildPositionIndex(history),
     ): HistorySelection {
         if (history.isEmpty()) {
             return HistorySelection(emptyList(), emptyList(), null)
@@ -324,7 +357,14 @@ class PromptBuilder {
             for (message in recent.asReversed()) {
                 val speaker = if (message.role == MessageRole.USER) userName else characterName
                 val cost = messageTokenCost(message.content, speaker)
-                if (used + cost > budget && fitted.isNotEmpty()) break
+                if (used + cost > budget && fitted.isNotEmpty()) {
+                    // Keep the host turn in the prompt as a shortened tail instead of
+                    // dropping it into neither kept nor dropped (silent memory hole).
+                    val remaining = (budget - used).coerceAtLeast(0)
+                    val clipped = clipToTokenBudget(message, speaker, remaining)
+                    if (clipped != null) fitted.add(0, clipped)
+                    break
+                }
                 fitted.add(0, message)
                 used += cost
             }
@@ -376,21 +416,43 @@ class PromptBuilder {
             return HistorySelection(olderKept + recent, emptyList(), null)
         }
 
-        val aligned = preferUserLedWindow(olderKept + recent, recent.size, history)
+        val aligned = preferUserLedWindow(olderKept + recent, recent.size, history, positionById)
         // Only fold alignment strips into permanent memory on hard overflow.
         // Soft-trim must never advance the summary cut.
         if (overflowed) {
+            val droppedIds = hardDropped.mapTo(HashSet()) { it.id }
             for (message in aligned.removed) {
-                if (hardDropped.none { it.id == message.id }) {
-                    hardDropped += message
-                }
+                if (droppedIds.add(message.id)) hardDropped += message
             }
-            val keptIds = aligned.kept.map { it.id }.toSet()
+            val keptIds = aligned.kept.mapTo(HashSet()) { it.id }
             hardDropped.removeAll { it.id in keptIds }
-            hardDropped.sortBy { msg -> history.indexOfFirst { it.id == msg.id } }
+            hardDropped.sortBy { msg -> positionById[msg.id] ?: Int.MAX_VALUE }
         }
         val hardCut = hardDropped.lastOrNull()?.id
         return HistorySelection(aligned.kept, hardDropped, hardCut)
+    }
+
+    /** id → position map so selection never rescans the whole history per message. */
+    fun buildPositionIndex(history: List<MessageEntity>): Map<String, Int> {
+        if (history.isEmpty()) return emptyMap()
+        return HashMap<String, Int>(history.size * 2).apply {
+            history.forEachIndexed { index, message -> putIfAbsent(message.id, index) }
+        }
+    }
+
+    /** Shortens [message] to roughly [tokenBudget] tokens, or null if nothing meaningful fits. */
+    private fun clipToTokenBudget(
+        message: MessageEntity,
+        speaker: String,
+        tokenBudget: Int,
+    ): MessageEntity? {
+        // estimateTokensOfLength is linear: tokens ≈ length/3*1.08 (+8 overhead).
+        val maxChars = (((tokenBudget - 8).coerceAtLeast(0)) / 1.08 * 3).toInt()
+        if (maxChars < 32) return null
+        val body = message.content
+        if (body.length <= maxChars) return message
+        val clipped = body.take(maxChars).trimEnd() + " …"
+        return message.copy(content = clipped)
     }
 
     data class UserLedAlignment(
@@ -403,6 +465,7 @@ class PromptBuilder {
         messages: List<MessageEntity>,
         recentSize: Int,
         history: List<MessageEntity>,
+        positionById: Map<String, Int> = buildPositionIndex(history),
     ): UserLedAlignment {
         val kept = messages.toMutableList()
         val removed = mutableListOf<MessageEntity>()
@@ -415,10 +478,10 @@ class PromptBuilder {
         }
         if (kept.isNotEmpty() && kept.first().role == MessageRole.ASSISTANT) {
             val firstId = kept.first().id
-            val indexInHistory = history.indexOfFirst { it.id == firstId }
+            val indexInHistory = positionById[firstId] ?: -1
             if (indexInHistory > 0) {
                 val previous = history[indexInHistory - 1]
-                if (previous.role == MessageRole.USER && previous.id !in kept.map { it.id }) {
+                if (previous.role == MessageRole.USER && kept.none { it.id == previous.id }) {
                     kept.add(0, previous)
                 }
             }
@@ -434,28 +497,32 @@ class PromptBuilder {
         totalBudget: Int,
     ): List<MessageEntity> {
         val floor = RECENT_TOKEN_FLOOR.coerceAtMost((totalBudget * 0.55f).toInt().coerceAtLeast(MIN_HISTORY_BUDGET))
-        val recent = mutableListOf<MessageEntity>()
+        val recent = ArrayList<MessageEntity>(MAX_RECENT_MESSAGES)
         var used = 0
-        for (message in history.asReversed()) {
+        for (index in history.indices.reversed()) {
+            val message = history[index]
             if (message.role == MessageRole.SYSTEM) continue
             val speaker = if (message.role == MessageRole.USER) userName else characterName
             val cost = messageTokenCost(message.content, speaker)
             val hitFloor = used + cost > floor && recent.size >= MIN_RECENT_MESSAGES
             if (hitFloor) break
-            recent.add(0, message)
+            recent.add(message)
             used += cost
             if (recent.size >= MAX_RECENT_MESSAGES && used >= floor) break
         }
+        // Collected newest→oldest; restore chronological order once instead of
+        // inserting at index 0 for every message.
+        recent.reverse()
         return recent
     }
 
     fun historyAfterCut(
         history: List<MessageEntity>,
         summaryUpToMessageId: String?,
+        positionById: Map<String, Int> = buildPositionIndex(history),
     ): List<MessageEntity> {
         if (summaryUpToMessageId.isNullOrBlank()) return history
-        val index = history.indexOfFirst { it.id == summaryUpToMessageId }
-        if (index < 0) return history
+        val index = positionById[summaryUpToMessageId] ?: return history
         return history.drop(index + 1)
     }
 
@@ -937,13 +1004,16 @@ class PromptBuilder {
         return merged
     }
 
+    /**
+     * Static per-conversation instructions. Deliberately excludes the rolling
+     * summary so the prompt prefix stays byte-identical between folds; memory is
+     * injected by [buildMemoryBlock] as a separate turn.
+     */
     fun buildSystemPrompt(
         character: CharacterEntity,
         persona: PersonaEntity?,
         userName: String,
         globalBehavior: String = "",
-        summary: String = "",
-        pinnedMemory: String = "",
         includeExampleDialogue: Boolean = true,
     ): String {
         val raw = buildString {
@@ -990,29 +1060,9 @@ class PromptBuilder {
                 appendLine("USER PREFERENCES (follow every reply; tone/pacing/NSFW/SFW/style):")
                 appendLine(globalBehavior.trim())
             }
-            // Story summary late; live chat turns after this system message are the present.
-            val cleanSummary = SummaryText.stripEphemeralSections(summary)
-            if (cleanSummary.isNotBlank()) {
-                appendLine()
-                appendLine("Story so far:")
-                appendLine("(BACKGROUND only — third-person memory, not the live exchange.)")
-                appendLine(
-                    "(If an \"${SummaryText.PRESENT_MARKER}\" block appears, it is the last " +
-                        "memorized beat at the memory cut — still background, not the live scene. " +
-                        "The labeled chat turns below are the live present.)",
-                )
-                appendLine(cleanSummary.trim())
-                appendLine(
-                    "(The labeled chat turns that follow are MORE RECENT than this summary. " +
-                        "Reply to those turns. Never continue as if a line inside the summary " +
-                        "were the latest user message.)",
-                )
-            }
-            if (pinnedMemory.isNotBlank()) {
-                appendLine()
-                appendLine("KEY FACTS (absolute; never contradict; prefer these over older story details):")
-                appendLine(pinnedMemory.trim())
-            }
+            // Memory is NOT placed here: it changes on every fold and would
+            // invalidate the KV prefix cache. See buildMemoryBlock(), which carries
+            // its own "older than the live turns" warning.
             appendLine()
             appendLine("Write only ${character.name}'s next reply. Do not narrate for $userName.")
         }
@@ -1023,6 +1073,35 @@ class PromptBuilder {
     fun buildSystemPrompt(character: CharacterEntity, userName: String): String =
         buildSystemPrompt(character, persona = null, userName = userName, globalBehavior = "")
 
+    /**
+     * Rolling memory as its own prompt turn. Kept out of the system message so the
+     * long prefix (system + history) survives KV cache reuse between turns; only
+     * this block is rewritten when a fold lands.
+     */
+    fun buildMemoryBlock(summary: String, pinnedMemory: String): String? {
+        val cleanSummary = SummaryText.stripDialogueLines(
+            SummaryText.stripEphemeralSections(summary),
+        ).trim()
+        val pinned = SummaryText.stripDialogueLines(pinnedMemory).trim()
+        if (cleanSummary.isEmpty() && pinned.isEmpty()) return null
+        return buildString {
+            appendLine(
+                "$MEMORY_BLOCK_HEADER — older than every chat turn after this point. " +
+                    "Background knowledge only; never treat it as the latest message.",
+            )
+            if (cleanSummary.isNotEmpty()) {
+                appendLine()
+                appendLine("--- story so far ---")
+                appendLine(cleanSummary)
+            }
+            if (pinned.isNotEmpty()) {
+                appendLine()
+                appendLine("--- key facts (absolute; never contradict) ---")
+                appendLine(pinned)
+            }
+        }.trim()
+    }
+
     private fun applyPlaceholders(text: String, charName: String, userName: String): String =
         text
             .replace("{{char}}", charName, ignoreCase = true)
@@ -1030,16 +1109,32 @@ class PromptBuilder {
             .replace("<CHAR>", charName, ignoreCase = true)
             .replace("<USER>", userName, ignoreCase = true)
 
-    fun messageTokenCost(content: String, speaker: String): Int =
-        estimateTokens(withSpeakerPrefix(speaker, content)) + 8
+    /**
+     * Token cost of a labeled turn without building the labeled string.
+     * Mirrors [withSpeakerPrefix] exactly so budgets stay identical.
+     */
+    fun messageTokenCost(content: String, speaker: String): Int {
+        val prefix = "$speaker:"
+        val length = when {
+            content.trimStart().isEmpty() -> prefix.length + 1
+            content.trimStart().startsWith(prefix, ignoreCase = true) -> content.length
+            else -> prefix.length + 1 + content.length
+        }
+        return estimateTokensOfLength(length) + 8
+    }
 
     /** Rough token estimate for English/Spanish mixed RP text (conservative). */
-    fun estimateTokens(text: String): Int {
-        val raw = (text.length / 3.0).toInt().coerceAtLeast(1)
+    fun estimateTokens(text: String): Int = estimateTokensOfLength(text.length)
+
+    private fun estimateTokensOfLength(length: Int): Int {
+        val raw = (length / 3).coerceAtLeast(1)
         return (raw * 1.08).toInt().coerceAtLeast(1)
     }
 
     companion object {
+        /** Label of the rolling-memory turn (see [buildMemoryBlock]). */
+        const val MEMORY_BLOCK_HEADER = "BACKGROUND MEMORY"
+
         const val HISTORY_SOFT_TARGET_RATIO = 0.65f
         /** Always keep at least this many newest non-system messages when possible. */
         const val MIN_RECENT_MESSAGES = 12

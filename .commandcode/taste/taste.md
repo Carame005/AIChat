@@ -1,0 +1,1 @@
+- Prefers to communicate in Spanish (writes requests in Spanish and expects the work to be discussed in that language). Confidence: 0.7

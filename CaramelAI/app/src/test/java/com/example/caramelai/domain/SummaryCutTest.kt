@@ -265,17 +265,8 @@ class SummaryCutTest {
     }
 
     @Test
-    fun provisionalSummaryKeepsDroppedTurnsVisibleInSystemPrompt() {
+    fun memoryBlockIsSeparateTurnAndNeverSystem() {
         val character = com.example.caramelai.data.db.CharacterEntity(id = "1", name = "Ganyu")
-        val dropped = listOf(
-            msg("d1", MessageRole.USER, "We met at the harbour."),
-            msg("d2", MessageRole.ASSISTANT, "I bought tea for both of us."),
-        )
-        val pending = SummaryText.compactPendingTranscript(dropped, "Carlos", "Ganyu")
-        val provisional = SummaryText.mergeProvisionalSummary(
-            existing = "They already knew each other.",
-            pending = pending,
-        )
         val history = listOf(
             msg("3", MessageRole.USER, "What now?"),
             msg("4", MessageRole.ASSISTANT, "Walk with me."),
@@ -287,17 +278,40 @@ class SummaryCutTest {
             fallbackUserName = "Carlos",
             contextSize = 8192,
             maxTokens = 256,
-            summary = provisional,
-            summaryUpToMessageId = "d2",
+            summary = "They already knew each other.",
+            summaryUpToMessageId = null,
             softTargetRatio = 1.0f,
         )
         val system = built.messages.first().content
-        assertTrue(system.contains("Story so far:"))
-        assertTrue(system.contains("They already knew each other."))
-        assertTrue(system.contains(SummaryText.OLDER_EVENTS_MARKER))
-        assertTrue(system.contains("We met at the harbour."))
-        assertTrue(system.contains("I bought tea for both of us."))
-        assertTrue(system.contains("MORE RECENT") || system.contains("live chat"))
+        // Static system prompt: memory must not be embedded here (KV cache reuse).
+        assertFalse(system.contains("They already knew each other."))
+        assertFalse(system.contains("Story so far:"))
+        // Memory arrives as its own turn, after the history.
+        val memoryIndex = built.messages.indexOfFirst {
+            it.role != MessageRole.SYSTEM && it.content.contains(PromptBuilder.MEMORY_BLOCK_HEADER)
+        }
+        assertTrue(memoryIndex > 0)
+        assertTrue(built.messages[memoryIndex].content.contains("They already knew each other."))
+        val lastHistoryIndex = built.messages.indexOfLast { it.content.contains("Walk with me.") }
+        assertTrue(memoryIndex >= lastHistoryIndex)
+    }
+
+    @Test
+    fun memoryBlockNeverCarriesDialogueLines() {
+        val character = com.example.caramelai.data.db.CharacterEntity(id = "1", name = "Ganyu")
+        val built = builder.buildDetailed(
+            character = character,
+            history = listOf(msg("1", MessageRole.USER, "Hi")),
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 256,
+            summary = "They met at the harbour.\nCarlos: Hide the letter\nGanyu: Okay",
+            summaryUpToMessageId = null,
+            softTargetRatio = 1.0f,
+        )
+        val allText = built.messages.joinToString("\n") { it.content }
+        assertFalse(allText.contains("Carlos: Hide the letter"))
     }
 
     @Test

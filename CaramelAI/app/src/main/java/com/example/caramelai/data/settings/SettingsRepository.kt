@@ -43,6 +43,10 @@ data class AppSettings(
     val xtcThreshold: Float = 0.1f,
     val repeatLastN: Int = 64,
     val maxTokens: Int = 512,
+    /**
+     * Prompt budget. The server runs `-c 12288 --kv-unified` and every slot reports
+     * n_ctx 12288 (verified via /slots), so 8192 fits a single request comfortably.
+     */
     val contextSize: Int = 8192,
     /** Last known server context size from GET /props; null if unknown. */
     val serverContextSize: Int? = null,

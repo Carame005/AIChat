@@ -56,7 +56,7 @@ Logs: `logs\preflight.log`, `logs\llama-server.log`
 - Base URL: `http://<PC-LAN-IP>:8081`
 - API key: `caramel-local-key`
 - Model: Q4 / Q5 in Settings (must exist under `models\`)
-- Context size: `8192` (app budget; server uses `-c 12288`)
+- Context size: `8192` (app prompt budget). The server uses `-c 12288 --kv-unified`, and **each** slot reports `n_ctx: 12288` (verified via `/slots`), so a single request has the full window.
 
 ## Smoke tests
 

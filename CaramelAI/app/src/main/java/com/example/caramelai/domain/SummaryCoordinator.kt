@@ -67,21 +67,6 @@ class SummaryCoordinator(
     }
 
     /**
-     * Drops currently queued or being folded for [conversationId] (for provisional
-     * summary text while the fold has not landed in DB yet).
-     */
-    fun pendingDropped(conversationId: String): List<MessageEntity> {
-        val merged = LinkedHashMap<String, MessageEntity>()
-        for (message in inFlight[conversationId]?.dropped.orEmpty()) {
-            merged[message.id] = message
-        }
-        for (message in queued[conversationId]?.dropped.orEmpty()) {
-            merged[message.id] = message
-        }
-        return merged.values.toList()
-    }
-
-    /**
      * Fold overflow into the summary now, under the per-conversation mutex.
      * Runs on the app scope so cancelling the caller's job (Stop) does not
      * abort the fold — only the await is cancelled.
@@ -138,6 +123,27 @@ class SummaryCoordinator(
     ) {
         if (dropped.isEmpty() && cutId == null) return
         enqueue(conversationId, settings, characterId, cutId, dropped)
+        startDrainIfNeeded(conversationId)
+    }
+
+    /**
+     * Queues the fold and registers the shadow cut without starting the LLM work.
+     * Call before streaming so later turns do not rediscover the same overflow;
+     * follow with [startDraining] once the reply is saved.
+     */
+    fun register(
+        conversationId: String,
+        settings: AppSettings,
+        characterId: String,
+        cutId: String?,
+        dropped: List<MessageEntity>,
+    ) {
+        if (dropped.isEmpty() && cutId == null) return
+        enqueue(conversationId, settings, characterId, cutId, dropped)
+    }
+
+    /** Starts any fold work queued by [register]. */
+    fun startDraining(conversationId: String) {
         startDrainIfNeeded(conversationId)
     }
 
@@ -224,12 +230,25 @@ class SummaryCoordinator(
                 }
             } finally {
                 draining.remove(conversationId)
-                // Race: schedule() after we decided Idle but before clearing draining.
+                releaseIfIdle(conversationId)
+                // Race: register()/schedule() after we decided Idle but before clearing draining.
                 if (queued.containsKey(conversationId)) {
                     startDrainIfNeeded(conversationId)
                 }
             }
         }
+    }
+
+    /** Drops the per-conversation mutex once nothing is pending (avoids a slow leak). */
+    private fun releaseIfIdle(conversationId: String) {
+        if (queued.containsKey(conversationId) ||
+            inFlight.containsKey(conversationId) ||
+            draining.containsKey(conversationId) ||
+            shadowCuts.containsKey(conversationId)
+        ) {
+            return
+        }
+        locks.remove(conversationId)
     }
 
     private enum class DrainOutcome { Idle, Continue, Retry }
