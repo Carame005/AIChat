@@ -12,6 +12,7 @@ object LlmModels {
     val known: List<KnownLlmModel> = listOf(
         KnownLlmModel(id = "Chaos-Unknown-12b.Q4_K_M"),
         KnownLlmModel(id = "Chaos-Unknown-12b.Q5_K_M"),
+        KnownLlmModel(id = "Reforged-Memories-12B.Q5_K_M"),
     )
 
     val defaultId: String = known.first().id

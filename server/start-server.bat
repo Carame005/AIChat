@@ -19,6 +19,7 @@ set "LLAMA_SERVER=%~dp0llama-server.exe"
 set "MODELS_DIR=%~dp0models"
 set "MODEL_Q4=%MODELS_DIR%\Chaos-Unknown-12b.Q4_K_M.gguf"
 set "MODEL_Q5=%MODELS_DIR%\Chaos-Unknown-12b.Q5_K_M.gguf"
+set "MODEL_REFORGED_Q5=%MODELS_DIR%\Reforged-Memories-12B.Q5_K_M.gguf"
 set "HOST=0.0.0.0"
 REM 8080 is often taken on Windows; use 8081 by default.
 set "PORT=8081"
@@ -29,6 +30,9 @@ REM Raise to 14336 if you have spare VRAM and summaries still fail under a full 
 set "CTX=12288"
 REM Two slots: chat (id_slot 0) and summary (id_slot 1); --kv-unified shares the pool
 set "NP=2"
+REM KV cache quantization (q8_0): ~0.5-0.8 GB less VRAM with near-zero quality loss.
+REM Requires flash attention (added below). Set empty - set "KV_QUANT=" - to disable.
+set "KV_QUANT=q8_0"
 REM Keep less free VRAM margin so more layers land on GPU (default fit-target is 1024 MiB)
 set "FIT_TARGET=128"
 REM Only one quant loaded at a time; switching from the app unloads the other
@@ -55,12 +59,20 @@ if not exist "%MODELS_DIR%" mkdir "%MODELS_DIR%"
 set "HAS_MODEL="
 if exist "%MODEL_Q4%" set "HAS_MODEL=1"
 if exist "%MODEL_Q5%" set "HAS_MODEL=1"
+if exist "%MODEL_REFORGED_Q5%" set "HAS_MODEL=1"
 if not defined HAS_MODEL (
-    echo ERROR: No Chaos-Unknown GGUF found in:
+    echo ERROR: No GGUF found in:
     echo   %MODELS_DIR%
-    echo Run download-model.bat for Q4, or download-model-q5.bat for Q5.
+    echo Run download-model.bat for Q4, download-model-q5.bat for Q5,
+    echo or download-model-reforged-q5.bat for Reforged Q5.
     pause
     exit /b 1
+)
+
+if defined KV_QUANT (
+    set "KV_ARGS=--cache-type-k %KV_QUANT% --cache-type-v %KV_QUANT% -fa on"
+) else (
+    set "KV_ARGS="
 )
 
 if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
@@ -79,6 +91,7 @@ REM Snapshot environment before start (helps debug CUDA/DLL mismatches)
     echo LLAMA_SERVER=%LLAMA_SERVER%
     echo MODELS_DIR=%MODELS_DIR%
     echo NGL=%NGL% CTX=%CTX% NP=%NP% FIT_TARGET=%FIT_TARGET% MODELS_MAX=%MODELS_MAX%
+    echo KV_QUANT=%KV_QUANT% KV_ARGS=%KV_ARGS%
     echo.
     echo ---- GGUF files ----
 )
@@ -107,10 +120,13 @@ echo Starting llama-server ROUTER on http://%HOST%:%PORT%
 echo Models dir: %MODELS_DIR%
 if exist "%MODEL_Q4%" echo   - Chaos-Unknown-12b.Q4_K_M.gguf
 if exist "%MODEL_Q5%" echo   - Chaos-Unknown-12b.Q5_K_M.gguf
+if exist "%MODEL_REFORGED_Q5%" echo   - Reforged-Memories-12B.Q5_K_M.gguf
 echo Context: %CTX%  GPU layers: %NGL%  parallel: %NP%  fit-target: %FIT_TARGET% MiB  models-max: %MODELS_MAX%
-echo KV: unified pool (--kv-unified). Extra VRAM vs -np 1 / -c 8192: roughly 0.6-1 GB on Q4.
+set "KV_DESC=unified pool (--kv-unified). Extra VRAM vs -np 1 / -c 8192: roughly 0.6-1 GB on Q4."
+if defined KV_QUANT set "KV_DESC=unified pool --kv-unified plus %KV_QUANT% cache K/V with flash-attn"
+echo KV: %KV_DESC%
 echo API key: %API_KEY%
-echo Chat template: Mistral Instruct via --jinja
+echo Chat template: per-GGUF via --jinja (Mistral Instruct for Chaos, ChatML for Reforged)
 echo Logging to: %LOG_FILE%  verbosity %LOG_VERBOSITY%
 echo Preflight: %DIAG_FILE%
 echo.
@@ -139,6 +155,7 @@ REM No -m: router mode. Autoload on request (needed or chat returns "model is no
   -c %CTX% ^
   -np %NP% ^
   --kv-unified ^
+  %KV_ARGS% ^
   -fit on ^
   -fitt %FIT_TARGET% ^
   --jinja ^

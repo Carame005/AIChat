@@ -5,6 +5,9 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.caramelai.R
+import com.example.caramelai.core.logging.AppLogger
+import com.example.caramelai.core.logging.LogCategory
+import com.example.caramelai.core.logging.LogFormat
 import com.example.caramelai.data.db.CharacterEntity
 import com.example.caramelai.data.db.ConversationEntity
 import com.example.caramelai.data.db.MessageEntity
@@ -67,6 +70,7 @@ class ChatViewModel(
     private val personaRepository: PersonaRepository,
     private val settingsRepository: SettingsRepository,
     private val summaryCoordinator: SummaryCoordinator,
+    private val logger: AppLogger = AppLogger.noop(),
 ) : AndroidViewModel(application) {
     val character: StateFlow<CharacterEntity?> =
         characterRepository.observeById(characterId)
@@ -165,6 +169,11 @@ class ChatViewModel(
     fun stop() {
         // Capture before cancel: generate()'s finally clears streamingText.
         val partial = _uiState.value.streamingText
+        logger.i(
+            LogCategory.CHAT,
+            "stop",
+            fields = mapOf("partialChars" to partial.length),
+        )
         val appendToId = pendingAppendToMessageId
         val replaceId = pendingReplaceMessageId
         val continuePrevious = pendingContinuePrevious
@@ -535,6 +544,23 @@ class ChatViewModel(
             // Declared outside try: the finally block must still drain a fold queued
             // before a later failure, otherwise the shadow cut would hide messages.
             var foldQueued = false
+            var chunkCount = 0
+            var streamedChars = 0
+            val startedAt = System.nanoTime()
+            logger.i(
+                LogCategory.CHAT,
+                "gen.start",
+                fields = linkedMapOf(
+                    "conv" to conversationId.take(8),
+                    "continue" to continueMode,
+                    "replace" to (replaceMessageId != null),
+                    "append" to (appendToMessageId != null),
+                    "avoid" to avoidTexts.size,
+                    "revise" to (revisionInstruction != null),
+                    "retry" to autoRetried,
+                ),
+            )
+            logger.memory(LogCategory.MEMORY, "gen.begin")
             _uiState.update {
                 it.copy(
                     isGenerating = true,
@@ -546,6 +572,14 @@ class ChatViewModel(
             try {
                 val settings = settingsRepository.settings.first()
                 val snapshot = chatRepository.getMessagesSnapshot(conversationId)
+                logger.d(
+                    LogCategory.MEMORY,
+                    "gen.snapshot",
+                    fields = linkedMapOf(
+                        "msgs" to snapshot.size,
+                        "chars" to snapshot.sumOf { it.content.length },
+                    ),
+                )
                 val priorAssistant = snapshot
                     .filter { it.role == MessageRole.ASSISTANT && it.id != replaceMessageId }
                     .takeLast(4)
@@ -593,6 +627,15 @@ class ChatViewModel(
                 plan.events.collect { event ->
                     when (event) {
                         is ChatStreamEvent.Chunk -> {
+                            if (chunkCount == 0) {
+                                logger.d(
+                                    LogCategory.NET,
+                                    "gen.firstToken",
+                                    fields = mapOf("ttftMs" to LogFormat.elapsedMs(startedAt)),
+                                )
+                            }
+                            chunkCount++
+                            streamedChars += event.text.length
                             buffer.append(event.text)
                             val now = SystemClock.uptimeMillis()
                             if (now - lastUiAt >= STREAM_UI_THROTTLE_MS) {
@@ -609,6 +652,17 @@ class ChatViewModel(
                 if (buffer.isNotEmpty()) {
                     _uiState.update { it.copy(streamingText = buffer.toString()) }
                 }
+                logger.i(
+                    LogCategory.CHAT,
+                    "gen.streamDone",
+                    fields = linkedMapOf(
+                        "chunks" to chunkCount,
+                        "chars" to streamedChars,
+                        "finish" to finishReason,
+                        "ms" to LogFormat.elapsedMs(startedAt),
+                    ),
+                )
+                logger.memory(LogCategory.MEMORY, "gen.afterStream")
                 val finalText = buffer.toString().trim()
                 if (finalText.isNotBlank()) {
                     val continueEcho = continueMode &&
@@ -619,6 +673,11 @@ class ChatViewModel(
                         )
                     if (continueEcho && !autoRetried) {
                         // Discard and retry once with a stronger anti-repetition note.
+                        logger.w(
+                            LogCategory.CHAT,
+                            "gen.reanswerRetry",
+                            fields = mapOf("chars" to finalText.length),
+                        )
                         generate(
                             continueMode = true,
                             appendToMessageId = null,
@@ -660,12 +719,30 @@ class ChatViewModel(
                             else ->
                                 chatRepository.saveAssistantMessage(conversationId, finalText)
                         }
+                        logger.i(
+                            LogCategory.CHAT,
+                            "gen.saved",
+                            fields = linkedMapOf(
+                                "mode" to when {
+                                    appendToMessageId != null -> "append"
+                                    replaceMessageId != null -> "variant"
+                                    continueMode && continuePrevious.isNotBlank() -> "continue"
+                                    else -> "new"
+                                },
+                                "chars" to finalText.length,
+                            ),
+                        )
                         if (RepetitionDetector.shouldStrengthenStyle(finalText, priorAssistant)) {
                             strengthenNextStyleNote = true
                         }
                     }
                 }
                 if (finishReason.equals("length", ignoreCase = true)) {
+                    logger.w(
+                        LogCategory.CHAT,
+                        "gen.truncated",
+                        fields = mapOf("chars" to finalText.length),
+                    )
                     _events.emit(
                         ChatEvent.Error(
                             getApplication<Application>().getString(R.string.chat_truncated_hint),
@@ -673,8 +750,27 @@ class ChatViewModel(
                     )
                 }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                logger.i(
+                    LogCategory.CHAT,
+                    "gen.cancelled",
+                    fields = linkedMapOf(
+                        "chunks" to chunkCount,
+                        "chars" to streamedChars,
+                        "ms" to LogFormat.elapsedMs(startedAt),
+                    ),
+                )
                 throw cancelled
             } catch (t: Throwable) {
+                logger.e(
+                    LogCategory.CHAT,
+                    "gen.fail",
+                    t,
+                    fields = linkedMapOf(
+                        "chunks" to chunkCount,
+                        "chars" to streamedChars,
+                        "ms" to LogFormat.elapsedMs(startedAt),
+                    ),
+                )
                 _events.emit(ChatEvent.Error(t.message ?: "Generation failed"))
             } finally {
                 // Must run even when generation failed: an un-drained shadow cut would

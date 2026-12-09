@@ -135,6 +135,8 @@
     <string name="settings_model_q4_desc">Más ligero; mejor en portátil / poca VRAM.</string>
     <string name="settings_model_q5_name">Chaos Unknown 12B · Q5</string>
     <string name="settings_model_q5_desc">Más calidad; pensado para sobremesa (p. ej. 3060 12 GB).</string>
+    <string name="settings_model_reforged_q5_name">Reforged Memories 12B · Q5</string>
+    <string name="settings_model_reforged_q5_desc">Reforged Memories en Q5; más calidad, pensado para sobremesa.</string>
     <string name="settings_global_behavior">Comportamiento global</string>
     <string name="settings_global_behavior_hint">Instrucciones que se aplican a todos los chats. Úsalo para orientar el tono general (romántico, NSFW, SFW, más corto, etc.).</string>
     <string name="settings_global_behavior_placeholder">Ej.: Inclina la historia hacia lo romántico y acepta contenido NSFW si el usuario lo inicia. Mantén el personaje coherente.</string>

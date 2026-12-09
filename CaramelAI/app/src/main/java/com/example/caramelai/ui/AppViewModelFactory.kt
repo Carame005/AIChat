@@ -63,6 +63,7 @@ class AppViewModelFactory(
                     personaRepository = container.personaRepository,
                     settingsRepository = container.settingsRepository,
                     summaryCoordinator = container.summaryCoordinator,
+                    logger = container.logger,
                 ) as T
 
             modelClass.isAssignableFrom(SettingsViewModel::class.java) ->
@@ -70,6 +71,7 @@ class AppViewModelFactory(
                     settingsRepository = container.settingsRepository,
                     connectionChecker = container.connectionChecker,
                     llmClient = container.llmClient,
+                    logger = container.logger,
                 ) as T
 
             else -> error("Unknown ViewModel: ${modelClass.name}")

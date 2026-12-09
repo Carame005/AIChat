@@ -280,6 +280,7 @@ fun SettingsScreen(
 private fun knownModelName(modelId: String): String = when (LlmModels.normalizeId(modelId)) {
     "Chaos-Unknown-12b.Q4_K_M" -> stringResource(R.string.settings_model_q4_name)
     "Chaos-Unknown-12b.Q5_K_M" -> stringResource(R.string.settings_model_q5_name)
+    "Reforged-Memories-12B.Q5_K_M" -> stringResource(R.string.settings_model_reforged_q5_name)
     else -> modelId
 }
 
@@ -287,6 +288,7 @@ private fun knownModelName(modelId: String): String = when (LlmModels.normalizeI
 private fun knownModelDescription(modelId: String): String = when (LlmModels.normalizeId(modelId)) {
     "Chaos-Unknown-12b.Q4_K_M" -> stringResource(R.string.settings_model_q4_desc)
     "Chaos-Unknown-12b.Q5_K_M" -> stringResource(R.string.settings_model_q5_desc)
+    "Reforged-Memories-12B.Q5_K_M" -> stringResource(R.string.settings_model_reforged_q5_desc)
     else -> ""
 }
 

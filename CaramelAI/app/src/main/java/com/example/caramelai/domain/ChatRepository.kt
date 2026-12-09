@@ -1,6 +1,9 @@
 package com.example.caramelai.domain
 
 import androidx.room.withTransaction
+import com.example.caramelai.core.logging.AppLogger
+import com.example.caramelai.core.logging.LogCategory
+import com.example.caramelai.core.logging.LogFormat
 import com.example.caramelai.data.db.AppDatabase
 import com.example.caramelai.data.db.ConversationDao
 import com.example.caramelai.data.db.ConversationEntity
@@ -28,6 +31,7 @@ class ChatRepository(
     private val llmClient: LlmClient,
     private val promptBuilder: PromptBuilder,
     private val database: AppDatabase,
+    private val logger: AppLogger = AppLogger.noop(),
 ) {
     fun observeConversations(characterId: String): Flow<List<ConversationEntity>> =
         conversationDao.observeByCharacter(characterId)
@@ -427,6 +431,11 @@ class ChatRepository(
                 built
             } else {
                 // Not folding yet — nothing to fold, but the cut must not move.
+                logger.d(
+                    LogCategory.SUMMARY,
+                    "fold.defer",
+                    fields = mapOf("dropped" to built.droppedForSummary.size),
+                )
                 built.copy(
                     newSummaryUpToMessageId = null,
                     droppedForSummary = emptyList(),
@@ -472,6 +481,35 @@ class ChatRepository(
             messages = plan.messages,
             params = params,
         )
+        val mode = when {
+            revising -> "revise"
+            regenerating -> "regen"
+            continueMode -> "continue"
+            else -> "new"
+        }
+        logger.d(
+            LogCategory.PROMPT,
+            "prompt.build",
+            fields = linkedMapOf(
+                "hist" to history.size,
+                "out" to plan.messages.size,
+                "chars" to plan.messages.sumOf { it.content.length },
+                "drop" to plan.droppedForSummary.size,
+                "trunc" to built.recentTruncated,
+                "fold" to (plan.newSummaryUpToMessageId != null),
+                "mode" to mode,
+                "avoid" to avoidTexts.size,
+                "ctx" to settings.effectiveContextSize(),
+                "maxTokens" to settings.maxTokens,
+            ),
+        )
+        plan.messages.lastOrNull()?.let { tail ->
+            logger.d(
+                LogCategory.PROMPT,
+                "prompt.tail",
+                fields = linkedMapOf("role" to tail.role, "text" to logger.preview(tail.content)),
+            )
+        }
         StreamReplyPlan(
             events = events,
             newSummaryUpToMessageId = plan.newSummaryUpToMessageId,
@@ -529,11 +567,12 @@ class ChatRepository(
         dropped: List<MessageEntity>,
     ): Boolean {
         if (dropped.isEmpty() && newCutId == null) return true
-        val conversation = conversationDao.getById(conversationId) ?: return false
+        val conversation = conversationDao.getById(conversationId)
+            ?: return abortSummary("noConversation", dropped)
         val expectedCut = conversation.summaryUpToMessageId
         val history = messageDao.getByConversation(conversationId)
         if (newCutId != null && !promptBuilder.isCutAhead(history, expectedCut, newCutId)) {
-            return false
+            return abortSummary("cutNotAhead", dropped)
         }
         val character = characterRepository.getById(characterId)
         val persona = resolvePersona(conversation.personaId, settings)
@@ -558,7 +597,7 @@ class ChatRepository(
                 ),
                 dropped = dropped,
                 closingBeat = closingBeat,
-            ) ?: return false
+            ) ?: return abortSummary("foldFailed", dropped)
             // A failed present micro-pass must not discard the background fold: that
             // left the cut frozen and re-summarized the same range on every message.
             // Do NOT fall back to the previous present beat — it describes the old cut
@@ -572,16 +611,28 @@ class ChatRepository(
             finalizeSummaryText(settings, withPresent)
         }
 
+        logger.d(
+            LogCategory.SUMMARY,
+            "apply.start",
+            fields = linkedMapOf(
+                "dropped" to dropped.size,
+                "cut" to (newCutId != null),
+                "prevChars" to conversation.summary.length,
+                "newChars" to mergedSummary.length,
+            ),
+        )
+
         // Re-read: discard if edit/delete or a manual memory edit raced us.
-        val fresh = conversationDao.getById(conversationId) ?: return false
-        if (fresh.summaryUpToMessageId != expectedCut) return false
-        if (fresh.summary != conversation.summary) return false
+        val fresh = conversationDao.getById(conversationId)
+            ?: return abortSummary("noConversationAfter", dropped)
+        if (fresh.summaryUpToMessageId != expectedCut) return abortSummary("cutMoved", dropped)
+        if (fresh.summary != conversation.summary) return abortSummary("summaryChanged", dropped)
         if (newCutId != null) {
             val stillExists = messageDao.getById(newCutId) != null
-            if (!stillExists) return false
+            if (!stillExists) return abortSummary("cutMessageMissing", dropped)
             val freshHistory = messageDao.getByConversation(conversationId)
             if (!promptBuilder.isCutAhead(freshHistory, fresh.summaryUpToMessageId, newCutId)) {
-                return false
+                return abortSummary("cutNotAheadAfter", dropped)
             }
         }
 
@@ -591,7 +642,21 @@ class ChatRepository(
             cutId = newCutId ?: fresh.summaryUpToMessageId,
             updatedAt = System.currentTimeMillis(),
         )
+        logger.d(
+            LogCategory.SUMMARY,
+            "apply.ok",
+            fields = linkedMapOf("chars" to mergedSummary.length, "cut" to (newCutId != null)),
+        )
         return true
+    }
+
+    private fun abortSummary(reason: String, dropped: List<MessageEntity>): Boolean {
+        logger.w(
+            LogCategory.SUMMARY,
+            "apply.abort",
+            fields = linkedMapOf("reason" to reason, "dropped" to dropped.size),
+        )
+        return false
     }
 
     private suspend fun finalizeSummaryText(settings: AppSettings, text: String): String {
@@ -603,7 +668,15 @@ class ChatRepository(
         // fold once the summary saturated, so fold cost grew with conversation age.
         if (result.length > (SummaryText.MAX_SUMMARY_CHARS * 6) / 5) {
             val condensed = condenseSummary(settings, result)
-            if (condensed != null) result = SummaryText.sanitize(condensed)
+            if (condensed != null) {
+                val before = result.length
+                result = SummaryText.sanitize(condensed)
+                logger.d(
+                    LogCategory.SUMMARY,
+                    "condense",
+                    fields = linkedMapOf("before" to before, "after" to result.length),
+                )
+            }
         }
         return if (present.isNullOrBlank()) {
             result
@@ -671,6 +744,11 @@ class ChatRepository(
             dropped = dropped,
             userName = userName,
             characterName = characterName,
+        )
+        logger.d(
+            LogCategory.SUMMARY,
+            "chunks",
+            fields = linkedMapOf("n" to chunks.size, "dropped" to dropped.size),
         )
         if (chunks.isEmpty()) {
             return previousSummary.trim().takeIf { it.isNotBlank() }
@@ -789,13 +867,52 @@ class ChatRepository(
             // parallel, so a fold never delays the user's next message.
             idSlot = LlmClient.SUMMARY_SLOT,
         )
+        val startedAt = System.nanoTime()
         return llmClient.completeDetailed(
             baseUrl = settings.baseUrl,
             apiKey = settings.apiKey,
             model = com.example.caramelai.data.remote.LlmModels.normalizeId(settings.modelId),
             messages = messages,
             params = params,
-        ).getOrNull()?.takeIf { it.text.isNotBlank() }
+        ).fold(
+            onSuccess = { completion ->
+                if (completion.text.isBlank()) {
+                    logger.w(
+                        LogCategory.SUMMARY,
+                        "fold.empty",
+                        fields = linkedMapOf(
+                            "maxTokens" to maxTokens,
+                            "ms" to LogFormat.elapsedMs(startedAt),
+                        ),
+                    )
+                    null
+                } else {
+                    logger.d(
+                        LogCategory.SUMMARY,
+                        "fold.ok",
+                        fields = linkedMapOf(
+                            "chars" to completion.text.length,
+                            "finish" to completion.finishReason,
+                            "ms" to LogFormat.elapsedMs(startedAt),
+                        ),
+                    )
+                    completion
+                }
+            },
+            onFailure = { error ->
+                logger.e(
+                    LogCategory.SUMMARY,
+                    "fold.fail",
+                    error,
+                    fields = linkedMapOf(
+                        "maxTokens" to maxTokens,
+                        "promptChars" to prompt.length,
+                        "ms" to LogFormat.elapsedMs(startedAt),
+                    ),
+                )
+                null
+            },
+        )
     }
 
     private suspend fun invalidateSummaryIfNeeded(

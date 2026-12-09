@@ -16,7 +16,7 @@ Clone on another PC, download the model + server binaries, build the app, and se
 
 - Windows 10/11
 - NVIDIA GPU with recent drivers (recommended; CPU-only works but is slower)
-- Disk space for the GGUF(s) you want (see [Minimum specs](#minimum-specs-q4--q5) below)
+- Disk space for the GGUF(s) you want (see [Minimum specs](#minimum-specs-q4--q5--reforged-q5) below)
 - Python 3 + [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) to download models:
   ```bat
   pip install -U "huggingface_hub[cli]"
@@ -31,9 +31,9 @@ Clone on another PC, download the model + server binaries, build the app, and se
 
 ---
 
-## Minimum specs (Q4 / Q5)
+## Minimum specs (Q4 / Q5 / Reforged Q5)
 
-Both quants are **Chaos Unknown 12B** ([mradermacher GGUF](https://huggingface.co/mradermacher/Chaos-Unknown-12b-GGUF)). App prompt budget defaults to **8192** tokens; the server runs **-c 12288** with **-np 2** (chat + summary slots, shared KV). Raise `-c` to **14336** in `start-server.bat` if you have spare VRAM and long-chat summaries still fail.
+Both Chaos quants are **Chaos Unknown 12B** ([mradermacher GGUF](https://huggingface.co/mradermacher/Chaos-Unknown-12b-GGUF)); the third option is **Reforged Memories 12B Q5** ([mradermacher GGUF](https://huggingface.co/mradermacher/Reforged-Memories-12B-GGUF), ~8.7 GB, ChatML template). App prompt budget defaults to **8192** tokens; the server runs **-c 12288** with **-np 2** (chat + summary slots, shared KV) and quantized **q8_0** KV cache. Raise `-c` to **14336** in `start-server.bat` if you have spare VRAM and long-chat summaries still fail.
 
 | | **Q4_K_M** | **Q5_K_M** |
 |---|---|---|
@@ -50,7 +50,8 @@ Notes:
 
 - Figures assume **one chat at a time**, app context **8192**, server `-c 12288` / `-np 2` (~0.6–1 GB extra VRAM vs 8192/np1 on Q4), and CUDA working.
 - Q5 needs more VRAM/RAM than Q4 for the same context; if it barely fits, lower context in the app **and** server `-c`/`-np`, or stick to Q4.
-- The app picks Q4/Q5 in Settings; `start-server.bat` runs in **router mode** and loads the requested GGUF.
+- Reforged Q5 has the same memory needs as Chaos Q5 (~8.7 GB weights); on a 4 GB GPU it also runs as a slow hybrid (many layers on CPU).
+- The app picks Chaos Q4 / Chaos Q5 / Reforged Q5 in Settings; `start-server.bat` runs in **router mode** and loads the requested GGUF.
 
 ---
 
@@ -85,10 +86,12 @@ From `server\`:
 ```bat
 download-model.bat
 download-model-q5.bat
+download-model-reforged-q5.bat
 ```
 
 - Q4 → `server\models\Chaos-Unknown-12b.Q4_K_M.gguf`
 - Q5 → `server\models\Chaos-Unknown-12b.Q5_K_M.gguf`
+- Reforged Q5 → `server\models\Reforged-Memories-12B.Q5_K_M.gguf`
 
 `start-server.bat` starts in router mode; choose the quant in the app Settings.
 
@@ -133,7 +136,7 @@ App UI language defaults to **English**; switch to Spanish in Settings if you wa
 |--------|----------------|
 | Base URL | `http://<PC-LAN-IP>:8081` |
 | API key | `caramel-local-key` |
-| Model | Q4 or Q5 (must exist under `server\models\`) |
+| Model | Chaos Q4 / Chaos Q5 / Reforged Q5 (must exist under `server\models\`) |
 | Context size | `8192` (app budget; server `-c` is 12288) |
 | Max tokens | Your choice (e.g. 512) |
 
@@ -148,6 +151,30 @@ Use the Wi‑Fi / Ethernet IPv4 (e.g. `192.168.1.42`) → `http://192.168.1.42:8
 **Official Android emulator:** use `http://10.0.2.2:8081` to reach the PC’s localhost.
 
 Use **Test connection** in Settings, or send a test message.
+
+### Diagnostic logs
+
+The app writes a rotating log file instead of relying on Logcat. It records AI requests/responses (model, message counts, sampling, TTFT, chunk count, finish reason, HTTP status), memory (heap used/max, `onTrimMemory`), summary-fold outcomes and uncaught exceptions. The API key is never logged; message text is truncated to ~180 chars.
+
+Path on the phone:
+
+```
+/sdcard/Android/data/com.example.caramelai/files/logs/caramel.log
+```
+
+Pull it with:
+
+```bat
+adb pull /sdcard/Android/data/com.example.caramelai/files/logs/caramel.log
+```
+
+If `adb pull` is blocked on Android 11+, use the debug build:
+
+```bat
+adb shell run-as com.example.caramelai cat files/logs/caramel.log > caramel.log
+```
+
+`caramel.log` is the active file; `caramel.1.log` / `caramel.2.log` are the previous 2 MB blocks (3 files, 6 MB max). Follow one turn through `gen.start` → `prompt.build` → `sse.start` → `sse.firstChunk` → `sse.done` → `gen.saved`; use the `MEMORY` and `SUM` lines for leaks and memory folds.
 
 ---
 
@@ -171,6 +198,7 @@ AIChat/
     ├── start-server.bat
     ├── download-model.bat
     ├── download-model-q5.bat
+    ├── download-model-reforged-q5.bat
     ├── Iniciar-Servidor.bat
     ├── README.md
     └── models/

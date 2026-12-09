@@ -1,1 +1,2 @@
-- Prefers to communicate in Spanish (writes requests in Spanish and expects the work to be discussed in that language). Confidence: 0.7
+- Prefers to communicate in Spanish (writes requests in Spanish and expects the work to be discussed in that language). Confidence: 0.8
+- Values detailed, self-contained diagnostics over relying on Android Studio's Logcat: wants logging specific enough to trace memory problems and the AI layer's requests/responses. Confidence: 0.6

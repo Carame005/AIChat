@@ -1,5 +1,7 @@
 package com.example.caramelai.domain
 
+import com.example.caramelai.core.logging.AppLogger
+import com.example.caramelai.core.logging.LogCategory
 import com.example.caramelai.data.db.MessageEntity
 import com.example.caramelai.data.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap
 class SummaryCoordinator(
     private val chatRepository: ChatRepository,
     private val promptBuilder: PromptBuilder,
+    private val logger: AppLogger = AppLogger.noop(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     private val locks = ConcurrentHashMap<String, Mutex>()
@@ -174,6 +177,15 @@ class SummaryCoordinator(
         if (shadow != null) {
             shadowCuts[conversationId] = shadow
         }
+        logger.d(
+            LogCategory.SUMMARY,
+            "queue",
+            fields = linkedMapOf(
+                "conv" to conversationId.take(8),
+                "dropped" to dropped.size,
+                "cut" to (cutId != null),
+            ),
+        )
     }
 
     private fun startDrainIfNeeded(conversationId: String) {
@@ -213,6 +225,15 @@ class SummaryCoordinator(
                         } else {
                             shadowCuts.remove(conversationId)
                             queued.remove(conversationId)
+                            logger.w(
+                                LogCategory.SUMMARY,
+                                "giveup",
+                                fields = linkedMapOf(
+                                    "conv" to conversationId.take(8),
+                                    "attempt" to attempt,
+                                    "dropped" to work.dropped.size,
+                                ),
+                            )
                             DrainOutcome.Idle
                         }
                     }
@@ -224,7 +245,13 @@ class SummaryCoordinator(
                         }
                         DrainOutcome.Retry -> {
                             attempt++
-                            delay(RETRY_BASE_DELAY_MS * attempt)
+                            val delayMs = RETRY_BASE_DELAY_MS * attempt
+                            logger.w(
+                                LogCategory.SUMMARY,
+                                "retry",
+                                fields = mapOf("attempt" to attempt, "delayMs" to delayMs),
+                            )
+                            delay(delayMs)
                         }
                     }
                 }
@@ -248,6 +275,18 @@ class SummaryCoordinator(
         ) {
             return
         }
+        logger.d(
+            LogCategory.SUMMARY,
+            "release",
+            fields = linkedMapOf(
+                "locks" to locks.size,
+                "queued" to queued.size,
+                "inFlight" to inFlight.size,
+                "draining" to draining.size,
+                "shadow" to shadowCuts.size,
+                "active" to _active.value.size,
+            ),
+        )
         locks.remove(conversationId)
     }
 
@@ -279,6 +318,7 @@ class SummaryCoordinator(
         )
         if (!pending.hasWork) {
             // Already folded / nothing left — do not flash the busy indicator.
+            logger.d(LogCategory.SUMMARY, "skip", fields = mapOf("reason" to "noWork"))
             return true
         }
         val foldCut = pending.cutId ?: pending.dropped.lastOrNull()?.id

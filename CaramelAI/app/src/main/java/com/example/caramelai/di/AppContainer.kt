@@ -2,6 +2,7 @@ package com.example.caramelai.di
 
 import android.app.Application
 import android.content.Context
+import com.example.caramelai.core.logging.AppLogger
 import com.example.caramelai.data.db.AppDatabase
 import com.example.caramelai.data.remote.LlmClient
 import com.example.caramelai.data.settings.SettingsRepository
@@ -12,13 +13,13 @@ import com.example.caramelai.domain.PersonaRepository
 import com.example.caramelai.domain.PromptBuilder
 import com.example.caramelai.domain.SummaryCoordinator
 
-class AppContainer(context: Context) {
+class AppContainer(context: Context, val logger: AppLogger) {
     private val appContext = context.applicationContext
     val application: Application = appContext as Application
 
     val database: AppDatabase = AppDatabase.create(appContext)
     val settingsRepository: SettingsRepository = SettingsRepository(appContext)
-    val llmClient: LlmClient = LlmClient()
+    val llmClient: LlmClient = LlmClient(logger = logger)
     val promptBuilder: PromptBuilder = PromptBuilder()
 
     val characterRepository: CharacterRepository = CharacterRepository(
@@ -37,11 +38,13 @@ class AppContainer(context: Context) {
         llmClient = llmClient,
         promptBuilder = promptBuilder,
         database = database,
+        logger = logger,
     )
 
     val summaryCoordinator: SummaryCoordinator = SummaryCoordinator(
         chatRepository = chatRepository,
         promptBuilder = promptBuilder,
+        logger = logger,
     )
 
     val connectionChecker: ConnectionChecker = ConnectionChecker(

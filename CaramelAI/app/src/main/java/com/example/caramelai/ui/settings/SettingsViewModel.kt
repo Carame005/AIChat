@@ -1,7 +1,10 @@
 package com.example.caramelai.ui.settings
 
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.caramelai.core.logging.AppLogger
+import com.example.caramelai.core.logging.LogCategory
 import com.example.caramelai.data.remote.KnownLlmModel
 import com.example.caramelai.data.remote.LlmClient
 import com.example.caramelai.data.remote.LlmModels
@@ -44,6 +47,7 @@ class SettingsViewModel(
     private val settingsRepository: SettingsRepository,
     private val connectionChecker: ConnectionChecker,
     private val llmClient: LlmClient,
+    private val logger: AppLogger = AppLogger.noop(),
 ) : ViewModel() {
     val settings: StateFlow<AppSettings> = settingsRepository.settings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
@@ -155,8 +159,7 @@ class SettingsViewModel(
     }
 
     private fun matchesModelId(knownId: String, remoteId: String): Boolean {
-        if (remoteId == knownId || remoteId.endsWith(knownId)) return true
-        val knownStem = knownId.removeSuffix(".gguf")
+        val knownStem = knownId.substringAfterLast('/').removeSuffix(".gguf")
         val remoteStem = remoteId.substringAfterLast('/').removeSuffix(".gguf")
         return knownStem == remoteStem
     }
@@ -232,10 +235,16 @@ class SettingsViewModel(
 
     override fun onCleared() {
         textPersistJob?.cancel()
+        val startedAt = SystemClock.elapsedRealtime()
         runBlocking {
             withContext(Dispatchers.IO) {
                 persistTextDraft()
             }
+        }
+        val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+        logger.d(LogCategory.UI, "onCleared", fields = mapOf("ms" to elapsedMs))
+        if (elapsedMs > SLOW_CLEAR_MS) {
+            logger.w(LogCategory.UI, "onCleared.blocked", fields = mapOf("ms" to elapsedMs))
         }
         super.onCleared()
     }
@@ -245,3 +254,5 @@ class SettingsViewModel(
         data class ConnectionFailed(val message: String) : SettingsEvent
     }
 }
+
+private const val SLOW_CLEAR_MS = 50L

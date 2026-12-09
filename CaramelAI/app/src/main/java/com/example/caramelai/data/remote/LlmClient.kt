@@ -1,5 +1,9 @@
 package com.example.caramelai.data.remote
 
+import com.example.caramelai.core.logging.AppLogger
+import com.example.caramelai.core.logging.LogCategory
+import com.example.caramelai.core.logging.LogFormat
+import com.example.caramelai.core.logging.RedactingHttpInterceptor
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -75,6 +79,7 @@ data class CompletionResult(
 )
 
 class LlmClient(
+    private val logger: AppLogger = AppLogger.noop(),
     private val json: Json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -85,6 +90,7 @@ class LlmClient(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        .addInterceptor(RedactingHttpInterceptor(logger))
         .build()
 
     private val healthClient: OkHttpClient = client.newBuilder()
@@ -106,6 +112,8 @@ class LlmClient(
             val props = json.decodeFromString(ServerPropsResponse.serializer(), body)
             props.defaultGenerationSettings?.nCtx?.takeIf { it > 0 }
                 ?: error("n_ctx not available in /props")
+        }.onSuccess { nCtx ->
+            logger.i(LogCategory.NET, "props.nctx", fields = mapOf("nCtx" to nCtx))
         }
     }
 
@@ -113,8 +121,12 @@ class LlmClient(
         val base = normalizeBaseUrl(baseUrl).getOrElse { return Result.failure(it) }
         val url = "$base/health"
         return getJson(url, apiKey, healthClient).fold(
-            onSuccess = { body -> Result.success(body.ifBlank { "ok" }) },
+            onSuccess = { body ->
+                logger.d(LogCategory.NET, "health.ok", fields = mapOf("host" to base))
+                Result.success(body.ifBlank { "ok" })
+            },
             onFailure = { err ->
+                logger.w(LogCategory.NET, "health.fail", err, fields = mapOf("host" to base))
                 val msg = err.message.orEmpty()
                 if (msg.startsWith("HTTP ")) {
                     Result.failure(err)
@@ -137,6 +149,8 @@ class LlmClient(
         return getJson(url, apiKey, healthClient).mapCatching { body ->
             json.decodeFromString(ModelsListResponse.serializer(), body)
                 .data.map { model -> model.id }
+        }.onSuccess { models ->
+            logger.d(LogCategory.NET, "models.count", fields = mapOf("n" to models.size))
         }
     }
 
@@ -156,11 +170,27 @@ class LlmClient(
         messages: List<ChatMessageDto>,
         params: GenerationParams,
     ): Result<CompletionResult> {
-        val base = normalizeBaseUrl(baseUrl).getOrElse { return Result.failure(it) }
+        val base = normalizeBaseUrl(baseUrl).getOrElse {
+            logger.w(LogCategory.NET, "complete.badUrl", fields = mapOf("error" to it.message))
+            return Result.failure(it)
+        }
         val requestBody = params.toRequest(model = model, messages = messages, stream = false)
         val payload = json.encodeToString(ChatCompletionRequest.serializer(), requestBody)
         // autoload=true: llama-server router loads the model on first request if needed
         val url = "$base/v1/chat/completions?autoload=true"
+        val startedAt = System.nanoTime()
+        logger.i(
+            LogCategory.NET,
+            "complete.start",
+            fields = linkedMapOf(
+                "host" to base,
+                "model" to model,
+                "slot" to params.idSlot,
+                "msgs" to messages.size,
+                "chars" to messages.sumOf { it.content.length },
+                "maxTokens" to params.maxTokens,
+            ),
+        )
         return suspendCancellableCoroutine { cont ->
             val builder = Request.Builder()
                 .url(url)
@@ -174,13 +204,32 @@ class LlmClient(
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (!cont.isActive) return
+                    logger.e(
+                        LogCategory.NET,
+                        "complete.fail",
+                        e,
+                        fields = linkedMapOf(
+                            "ms" to LogFormat.elapsedMs(startedAt),
+                            "cancelled" to call.isCanceled(),
+                        ),
+                    )
                     cont.resume(Result.failure(e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
                     response.use {
                         val body = it.body?.string().orEmpty()
+                        val elapsedMs = LogFormat.elapsedMs(startedAt)
                         if (!it.isSuccessful) {
+                            logger.e(
+                                LogCategory.NET,
+                                "complete.fail",
+                                fields = linkedMapOf(
+                                    "status" to it.code,
+                                    "ms" to elapsedMs,
+                                    "body" to LogFormat.oneLine(body, 200),
+                                ),
+                            )
                             cont.resume(
                                 Result.failure(IOException("HTTP ${it.code}: $body")),
                             )
@@ -200,12 +249,32 @@ class LlmClient(
                         }.fold(
                             onSuccess = { result ->
                                 if (result.text.isBlank()) {
+                                    logger.w(
+                                        LogCategory.NET,
+                                        "complete.empty",
+                                        fields = mapOf("ms" to elapsedMs),
+                                    )
                                     cont.resume(Result.failure(IOException("Empty completion")))
                                 } else {
+                                    logger.i(
+                                        LogCategory.NET,
+                                        "complete.ok",
+                                        fields = linkedMapOf(
+                                            "chars" to result.text.length,
+                                            "finish" to result.finishReason,
+                                            "ms" to elapsedMs,
+                                        ),
+                                    )
                                     cont.resume(Result.success(result))
                                 }
                             },
                             onFailure = { err ->
+                                logger.e(
+                                    LogCategory.NET,
+                                    "complete.parseFail",
+                                    err,
+                                    fields = mapOf("ms" to elapsedMs),
+                                )
                                 cont.resume(Result.failure(IOException(err.message, err)))
                             },
                         )
@@ -223,9 +292,14 @@ class LlmClient(
         params: GenerationParams,
     ): Flow<ChatStreamEvent> = callbackFlow {
         val base = normalizeBaseUrl(baseUrl).getOrElse {
+            logger.w(LogCategory.NET, "sse.badUrl", fields = mapOf("error" to it.message))
             close(it)
             return@callbackFlow
         }
+        val startedAt = System.nanoTime()
+        var chunkCount = 0
+        var streamedChars = 0
+        var firstChunkMs = -1L
         val requestBody = params.toRequest(model = model, messages = messages, stream = true)
         val payload = json.encodeToString(ChatCompletionRequest.serializer(), requestBody)
         val url = "$base/v1/chat/completions?autoload=true"
@@ -238,11 +312,35 @@ class LlmClient(
         }
         val request = builder.build()
 
+        logger.i(
+            LogCategory.NET,
+            "sse.start",
+            fields = linkedMapOf(
+                "host" to base,
+                "model" to model,
+                "slot" to params.idSlot,
+                "msgs" to messages.size,
+                "chars" to messages.sumOf { it.content.length },
+                "maxTokens" to params.maxTokens,
+                "temp" to params.temperature,
+            ),
+        )
+
         var finishReason: String? = null
         var completed = false
         fun completeDone() {
             if (completed) return
             completed = true
+            logger.i(
+                LogCategory.NET,
+                "sse.done",
+                fields = linkedMapOf(
+                    "chunks" to chunkCount,
+                    "chars" to streamedChars,
+                    "finish" to finishReason,
+                    "ms" to LogFormat.elapsedMs(startedAt),
+                ),
+            )
             trySend(ChatStreamEvent.Done(finishReason))
             close()
         }
@@ -258,6 +356,15 @@ class LlmClient(
                     completeDone()
                     return
                 }
+                chunkCount++
+                if (firstChunkMs < 0L) {
+                    firstChunkMs = LogFormat.elapsedMs(startedAt)
+                    logger.d(
+                        LogCategory.NET,
+                        "sse.firstChunk",
+                        fields = mapOf("ttftMs" to firstChunkMs),
+                    )
+                }
                 try {
                     val chunk = json.decodeFromString(ChatCompletionChunk.serializer(), data)
                     val choice = chunk.choices.firstOrNull()
@@ -267,10 +374,19 @@ class LlmClient(
                     }
                     val content = choice?.delta?.content
                     if (!content.isNullOrEmpty()) {
+                        streamedChars += content.length
                         trySend(ChatStreamEvent.Chunk(content))
                     }
                 } catch (_: Exception) {
                     // Ignore malformed intermediate chunks
+                    logger.w(
+                        LogCategory.NET,
+                        "sse.badChunk",
+                        fields = linkedMapOf(
+                            "len" to data.length,
+                            "head" to LogFormat.oneLine(data, 80),
+                        ),
+                    )
                 }
             }
 
@@ -292,6 +408,18 @@ class LlmClient(
                     else ->
                         "Streaming failed"
                 }
+                logger.e(
+                    LogCategory.NET,
+                    "sse.fail",
+                    t,
+                    fields = linkedMapOf(
+                        "status" to response?.code,
+                        "chunks" to chunkCount,
+                        "chars" to streamedChars,
+                        "ms" to LogFormat.elapsedMs(startedAt),
+                        "body" to LogFormat.oneLine(body, 200),
+                    ),
+                )
                 close(IOException(message, t))
             }
 
@@ -301,7 +429,19 @@ class LlmClient(
         }
 
         val eventSource = factory.newEventSource(request, listener)
-        awaitClose { eventSource.cancel() }
+        awaitClose {
+            logger.d(
+                LogCategory.NET,
+                "sse.close",
+                fields = linkedMapOf(
+                    "completed" to completed,
+                    "chunks" to chunkCount,
+                    "chars" to streamedChars,
+                    "ms" to LogFormat.elapsedMs(startedAt),
+                ),
+            )
+            eventSource.cancel()
+        }
     }
 
     private fun normalizeBaseUrl(baseUrl: String): Result<String> {
