@@ -15,13 +15,18 @@ import com.example.caramelai.data.db.MessageRole
 import com.example.caramelai.data.db.MessageVariants
 import com.example.caramelai.data.db.PersonaEntity
 import com.example.caramelai.data.remote.ChatStreamEvent
+import com.example.caramelai.data.remote.LlmErrorClass
+import com.example.caramelai.data.remote.LlmException
+import com.example.caramelai.data.remote.LlmRequestIds
 import com.example.caramelai.data.settings.SettingsRepository
 import com.example.caramelai.domain.CharacterRepository
 import com.example.caramelai.domain.ChatRepository
+import com.example.caramelai.domain.InferenceLane
 import com.example.caramelai.domain.PersonaRepository
 import com.example.caramelai.domain.PromptBuilder
 import com.example.caramelai.domain.RepetitionDetector
 import com.example.caramelai.domain.SummaryCoordinator
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,6 +75,7 @@ class ChatViewModel(
     private val personaRepository: PersonaRepository,
     private val settingsRepository: SettingsRepository,
     private val summaryCoordinator: SummaryCoordinator,
+    private val inferenceLane: InferenceLane = chatRepository.inferenceLane(),
     private val logger: AppLogger = AppLogger.noop(),
 ) : AndroidViewModel(application) {
     val character: StateFlow<CharacterEntity?> =
@@ -341,8 +347,16 @@ class ChatViewModel(
             val conversation = chatRepository.createConversation(
                 characterId = characterId,
                 personaId = conversation.value?.personaId ?: settings.defaultPersonaId,
+                useDarkPreset = settings.darkPresetDefault,
             )
             _events.emit(ChatEvent.OpenConversation(conversation.id))
+        }
+    }
+
+    fun toggleDarkPreset() {
+        viewModelScope.launch {
+            val current = conversation.value?.useDarkPreset == true
+            chatRepository.setDarkPreset(conversationId, !current)
         }
     }
 
@@ -547,10 +561,13 @@ class ChatViewModel(
             var chunkCount = 0
             var streamedChars = 0
             val startedAt = System.nanoTime()
+            val genId = LlmRequestIds.next("g")
+            var laneHeld = false
             logger.i(
                 LogCategory.CHAT,
                 "gen.start",
                 fields = linkedMapOf(
+                    "genId" to genId,
                     "conv" to conversationId.take(8),
                     "continue" to continueMode,
                     "replace" to (replaceMessageId != null),
@@ -570,12 +587,15 @@ class ChatViewModel(
                 )
             }
             try {
+                inferenceLane.beginChat(genId)
+                laneHeld = true
                 val settings = settingsRepository.settings.first()
                 val snapshot = chatRepository.getMessagesSnapshot(conversationId)
                 logger.d(
                     LogCategory.MEMORY,
                     "gen.snapshot",
                     fields = linkedMapOf(
+                        "genId" to genId,
                         "msgs" to snapshot.size,
                         "chars" to snapshot.sumOf { it.content.length },
                     ),
@@ -591,7 +611,7 @@ class ChatViewModel(
                     ""
                 }
                 val effectiveCut = summaryCoordinator.effectiveCut(conversationId, snapshot)
-                val plan = chatRepository.prepareStreamReply(
+                suspend fun buildPlan() = chatRepository.prepareStreamReply(
                     conversationId = conversationId,
                     settings = settings,
                     characterId = characterId,
@@ -603,6 +623,7 @@ class ChatViewModel(
                     continueRejectedOpening = continueRejectedOpening,
                     effectiveSummaryCut = effectiveCut,
                 )
+                var plan = buildPlan()
                 // Register shadow cut BEFORE streaming so a follow-up message cannot
                 // rediscover the same overflow, but defer the summarizer LLM until the
                 // reply is saved: with -np 2 --kv-unified a concurrent fold evicts the
@@ -624,28 +645,79 @@ class ChatViewModel(
                 val buffer = StringBuilder()
                 var finishReason: String? = null
                 var lastUiAt = 0L
-                plan.events.collect { event ->
-                    when (event) {
-                        is ChatStreamEvent.Chunk -> {
-                            if (chunkCount == 0) {
-                                logger.d(
-                                    LogCategory.NET,
-                                    "gen.firstToken",
-                                    fields = mapOf("ttftMs" to LogFormat.elapsedMs(startedAt)),
-                                )
-                            }
-                            chunkCount++
-                            streamedChars += event.text.length
-                            buffer.append(event.text)
-                            val now = SystemClock.uptimeMillis()
-                            if (now - lastUiAt >= STREAM_UI_THROTTLE_MS) {
-                                lastUiAt = now
-                                _uiState.update { it.copy(streamingText = buffer.toString()) }
+                var streamAttempt = 0
+                while (true) {
+                    try {
+                        if (streamAttempt > 0) {
+                            buffer.clear()
+                            chunkCount = 0
+                            streamedChars = 0
+                            _uiState.update { it.copy(streamingText = "") }
+                            plan = buildPlan()
+                        }
+                        plan.events.collect { event ->
+                            when (event) {
+                                is ChatStreamEvent.Chunk -> {
+                                    if (chunkCount == 0) {
+                                        logger.d(
+                                            LogCategory.NET,
+                                            "gen.firstToken",
+                                            fields = linkedMapOf(
+                                                "genId" to genId,
+                                                "reqId" to plan.reqId,
+                                                "ttftMs" to LogFormat.elapsedMs(startedAt),
+                                            ),
+                                        )
+                                    }
+                                    chunkCount++
+                                    streamedChars += event.text.length
+                                    buffer.append(event.text)
+                                    val now = SystemClock.uptimeMillis()
+                                    if (now - lastUiAt >= STREAM_UI_THROTTLE_MS) {
+                                        lastUiAt = now
+                                        _uiState.update { it.copy(streamingText = buffer.toString()) }
+                                    }
+                                }
+                                is ChatStreamEvent.Done -> {
+                                    finishReason = event.finishReason
+                                    val actual = event.usage?.promptTokens
+                                    val modelId = plan.modelId
+                                    val estTokens = plan.estTokens
+                                    if (modelId != null && estTokens > 0 && actual != null) {
+                                        chatRepository.observePromptUsage(
+                                            modelId,
+                                            estTokens,
+                                            actual,
+                                        )
+                                    }
+                                    logger.d(
+                                        LogCategory.NET,
+                                        "gen.usage",
+                                        fields = linkedMapOf(
+                                            "genId" to genId,
+                                            "reqId" to (event.reqId ?: plan.reqId),
+                                            "estTokens" to estTokens,
+                                        ) + (event.usage?.toLogFields() ?: emptyMap()),
+                                    )
+                                }
                             }
                         }
-                        is ChatStreamEvent.Done -> {
-                            finishReason = event.finishReason
+                        break
+                    } catch (llm: LlmException) {
+                        if (llm.errorClass == LlmErrorClass.HTTP_503 && streamAttempt < 1) {
+                            streamAttempt++
+                            logger.w(
+                                LogCategory.CHAT,
+                                "gen.retry503",
+                                fields = linkedMapOf(
+                                    "genId" to genId,
+                                    "attempt" to streamAttempt,
+                                ),
+                            )
+                            delay(2_500L)
+                            continue
                         }
+                        throw llm
                     }
                 }
                 // Always flush the final buffer so the UI matches what we persist.
@@ -656,6 +728,8 @@ class ChatViewModel(
                     LogCategory.CHAT,
                     "gen.streamDone",
                     fields = linkedMapOf(
+                        "genId" to genId,
+                        "reqId" to plan.reqId,
                         "chunks" to chunkCount,
                         "chars" to streamedChars,
                         "finish" to finishReason,
@@ -754,6 +828,7 @@ class ChatViewModel(
                     LogCategory.CHAT,
                     "gen.cancelled",
                     fields = linkedMapOf(
+                        "genId" to genId,
                         "chunks" to chunkCount,
                         "chars" to streamedChars,
                         "ms" to LogFormat.elapsedMs(startedAt),
@@ -761,11 +836,15 @@ class ChatViewModel(
                 )
                 throw cancelled
             } catch (t: Throwable) {
+                val errClass = (t as? LlmException)?.errorClass
+                    ?: LlmErrorClass.from(null, t.message, t)
                 logger.e(
                     LogCategory.CHAT,
                     "gen.fail",
                     t,
                     fields = linkedMapOf(
+                        "genId" to genId,
+                        "errClass" to errClass.name,
                         "chunks" to chunkCount,
                         "chars" to streamedChars,
                         "ms" to LogFormat.elapsedMs(startedAt),
@@ -773,6 +852,9 @@ class ChatViewModel(
                 )
                 _events.emit(ChatEvent.Error(t.message ?: "Generation failed"))
             } finally {
+                if (laneHeld) {
+                    inferenceLane.endChat(genId)
+                }
                 // Must run even when generation failed: an un-drained shadow cut would
                 // keep hiding messages from the prompt without ever summarizing them.
                 if (foldQueued) {

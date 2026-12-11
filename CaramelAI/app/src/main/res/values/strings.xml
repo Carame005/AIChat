@@ -148,6 +148,14 @@
     <string name="settings_global_behavior">Global behavior</string>
     <string name="settings_global_behavior_hint">Instructions applied to every chat. Use this for overall tone (romantic, NSFW, SFW, shorter replies, etc.).</string>
     <string name="settings_global_behavior_placeholder">e.g. Lean romantic and allow NSFW if the user starts it. Keep the character consistent.</string>
+    <string name="settings_intense_preset">Intense tone preset</string>
+    <string name="settings_intense_preset_hint">Custom text injected only when a chat has Intense on. Supports {{char}} and {{user}}. Sampler overrides (temp/min_p/top_p/repeat/DRY) apply automatically; leave texts blank to only change sampling.</string>
+    <string name="settings_intense_default">On by default for new chats</string>
+    <string name="settings_intense_system_label">System prefix (prepended to the system prompt)</string>
+    <string name="settings_intense_system_placeholder">Optional instructions at the top of the system prompt…</string>
+    <string name="settings_intense_post_label">Depth-1 note (just before the latest user message)</string>
+    <string name="settings_intense_post_placeholder">Optional note kept close to generation…</string>
+    <string name="chat_intense_preset">Intense</string>
     <string name="settings_generation">Generation</string>
     <string name="settings_temperature">Temperature</string>
     <string name="settings_temperature_desc">Creativity. Higher = more creative/unpredictable; lower = more coherent and repetitive.</string>

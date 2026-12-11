@@ -3,6 +3,7 @@ package com.example.caramelai.data.settings
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -50,15 +51,36 @@ data class AppSettings(
     val contextSize: Int = 8192,
     /** Last known server context size from GET /props; null if unknown. */
     val serverContextSize: Int? = null,
+    /**
+     * Tokens reserved as a safety margin inside [contextSize] (template overhead,
+     * estimation drift). Applied by [budgetedContextSize].
+     */
+    val contextSafetyMargin: Int = 512,
     val globalBehavior: String = "",
+    /** Default for new chats: when true, conversations start with useDarkPreset on. */
+    val darkPresetDefault: Boolean = false,
+    /** User-edited INTENSE system-prefix text (empty = no injection). */
+    val intenseSystemPrefix: String = "",
+    /** User-edited INTENSE depth-1 post-history note (empty = no injection). */
+    val intensePostHistory: String = "",
     val theme: AppTheme = AppTheme.Dark,
     val botListLayout: BotListLayout = BotListLayout.GRID,
     val defaultPersonaId: String? = null,
 ) {
-    /** Effective context used for prompt budgeting. */
+    /** Raw effective context (app vs server), before safety margin. */
     fun effectiveContextSize(): Int {
         val server = serverContextSize
         return if (server != null && server > 0) minOf(contextSize, server) else contextSize
+    }
+
+    /**
+     * Context size passed to [com.example.caramelai.domain.PromptBuilder]:
+     * effective size minus [contextSafetyMargin], still leaving room for maxTokens.
+     */
+    fun budgetedContextSize(): Int {
+        val raw = effectiveContextSize()
+        val margin = contextSafetyMargin.coerceAtLeast(0)
+        return (raw - margin).coerceAtLeast(maxTokens + 256)
     }
 
     companion object {
@@ -100,7 +122,11 @@ class SettingsRepository(context: Context) {
             } else {
                 prefs[Keys.SERVER_CONTEXT_SIZE] = next.serverContextSize
             }
+            prefs[Keys.CONTEXT_SAFETY_MARGIN] = next.contextSafetyMargin
             prefs[Keys.GLOBAL_BEHAVIOR] = next.globalBehavior
+            prefs[Keys.DARK_PRESET_DEFAULT] = next.darkPresetDefault
+            prefs[Keys.INTENSE_SYSTEM_PREFIX] = next.intenseSystemPrefix
+            prefs[Keys.INTENSE_POST_HISTORY] = next.intensePostHistory
             prefs[Keys.THEME] = next.theme.name
             prefs[Keys.BOT_LIST_LAYOUT] = next.botListLayout.name
             if (next.defaultPersonaId == null) {
@@ -134,7 +160,11 @@ class SettingsRepository(context: Context) {
             maxTokens = this[Keys.MAX_TOKENS] ?: defaults.maxTokens,
             contextSize = this[Keys.CONTEXT_SIZE] ?: defaults.contextSize,
             serverContextSize = this[Keys.SERVER_CONTEXT_SIZE],
+            contextSafetyMargin = this[Keys.CONTEXT_SAFETY_MARGIN] ?: defaults.contextSafetyMargin,
             globalBehavior = this[Keys.GLOBAL_BEHAVIOR] ?: defaults.globalBehavior,
+            darkPresetDefault = this[Keys.DARK_PRESET_DEFAULT] ?: defaults.darkPresetDefault,
+            intenseSystemPrefix = this[Keys.INTENSE_SYSTEM_PREFIX] ?: defaults.intenseSystemPrefix,
+            intensePostHistory = this[Keys.INTENSE_POST_HISTORY] ?: defaults.intensePostHistory,
             theme = this[Keys.THEME]?.let {
                 runCatching { AppTheme.valueOf(it) }.getOrDefault(AppTheme.Dark)
             } ?: AppTheme.Dark,
@@ -166,7 +196,11 @@ class SettingsRepository(context: Context) {
         val MAX_TOKENS = intPreferencesKey("max_tokens")
         val CONTEXT_SIZE = intPreferencesKey("context_size")
         val SERVER_CONTEXT_SIZE = intPreferencesKey("server_context_size")
+        val CONTEXT_SAFETY_MARGIN = intPreferencesKey("context_safety_margin")
         val GLOBAL_BEHAVIOR = stringPreferencesKey("global_behavior")
+        val DARK_PRESET_DEFAULT = booleanPreferencesKey("dark_preset_default")
+        val INTENSE_SYSTEM_PREFIX = stringPreferencesKey("intense_system_prefix")
+        val INTENSE_POST_HISTORY = stringPreferencesKey("intense_post_history")
         val THEME = stringPreferencesKey("theme")
         val BOT_LIST_LAYOUT = stringPreferencesKey("bot_list_layout")
         val DEFAULT_PERSONA_ID = stringPreferencesKey("default_persona_id")

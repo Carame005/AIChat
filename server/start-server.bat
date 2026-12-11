@@ -27,6 +27,10 @@ REM auto = offload as many layers as fit in VRAM (99 often fails to 0 on 4 GB GP
 set "NGL=auto"
 REM 12288: ~8k for chat + room for a background summary on a second parallel slot
 REM Raise to 14336 if you have spare VRAM and summaries still fail under a full chat window
+REM Benchmarks before changing: bench-replay.ps1 + bench-monitor.ps1 (see README A/B/C)
+REM   A (default): CTX=12288 NP=2 --kv-unified
+REM   B: CTX=10240 NP=1 (omit --kv-unified; summary must use slot 0)
+REM   C: CTX=16384 NP=2 (omit --kv-unified; ~8192 per slot)
 set "CTX=12288"
 REM Two slots: chat (id_slot 0) and summary (id_slot 1); --kv-unified shares the pool
 set "NP=2"

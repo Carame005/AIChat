@@ -69,6 +69,7 @@ class CharacterListViewModel(
             val conversation = chatRepository.findOrCreateLatestConversation(
                 characterId = characterId,
                 defaultPersonaId = settings.defaultPersonaId,
+                useDarkPreset = settings.darkPresetDefault,
             )
             _events.emit(ListEvent.OpenChat(characterId, conversation.id))
         }

@@ -3,6 +3,8 @@ package com.example.caramelai.domain
 import com.example.caramelai.core.logging.AppLogger
 import com.example.caramelai.core.logging.LogCategory
 import com.example.caramelai.data.db.MessageEntity
+import com.example.caramelai.data.remote.LlmErrorClass
+import com.example.caramelai.data.remote.LlmRequestIds
 import com.example.caramelai.data.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,10 +28,14 @@ import java.util.concurrent.ConcurrentHashMap
  * While a fold is queued or running, a shadow cut hides already-pending drops
  * from the next prompt build so chatting mid-update does not re-schedule the
  * same overflow in a loop.
+ *
+ * Summary LLM calls wait for [InferenceLane] idle and may be preempted by chat;
+ * failed folds use a cooldown so the same range is not retried every turn.
  */
 class SummaryCoordinator(
     private val chatRepository: ChatRepository,
     private val promptBuilder: PromptBuilder,
+    private val inferenceLane: InferenceLane = InferenceLane(),
     private val logger: AppLogger = AppLogger.noop(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
@@ -49,11 +55,25 @@ class SummaryCoordinator(
     /** Ensures only one drain loop runs per conversation. */
     private val draining = ConcurrentHashMap<String, Boolean>()
 
+    /** After give-up, suppress re-queue of the same cut until cooldown expires. */
+    private val cooldowns = ConcurrentHashMap<String, Cooldown>()
+
+    private data class Cooldown(
+        val cutId: String?,
+        val untilElapsedRealtime: Long,
+        val errorClass: LlmErrorClass?,
+    )
+
     private data class QueuedFold(
         val settings: AppSettings,
         val characterId: String,
         val cutId: String?,
         val dropped: List<MessageEntity>,
+        val foldId: String = LlmRequestIds.next("f"),
+        val preemptions: Int = 0,
+        /** Chunk index → already-folded background text (survives preemption). */
+        val chunkCache: Map<Int, String> = emptyMap(),
+        val chunkMaxChars: Int = SummaryChunker.DEFAULT_MAX_CHARS,
     )
 
     /**
@@ -67,35 +87,6 @@ class SummaryCoordinator(
         val dbCut = chatRepository.getSummaryCut(conversationId)
         val shadow = shadowCuts[conversationId] ?: return dbCut
         return if (promptBuilder.isCutAhead(history, dbCut, shadow)) shadow else dbCut
-    }
-
-    /**
-     * Fold overflow into the summary now, under the per-conversation mutex.
-     * Runs on the app scope so cancelling the caller's job (Stop) does not
-     * abort the fold — only the await is cancelled.
-     */
-    suspend fun foldNow(
-        conversationId: String,
-        settings: AppSettings,
-        characterId: String,
-        cutId: String?,
-        dropped: List<MessageEntity>,
-    ): Boolean {
-        if (dropped.isEmpty() && cutId == null) return true
-        val mutex = locks.getOrPut(conversationId) { Mutex() }
-        return scope.async {
-            mutex.withLock {
-                foldUnderLock(
-                    conversationId = conversationId,
-                    settings = settings,
-                    characterId = characterId,
-                    cutId = cutId,
-                    dropped = dropped,
-                ).also { ok ->
-                    if (ok) clearShadowIfCovered(conversationId)
-                }
-            }
-        }.await()
     }
 
     /**
@@ -113,23 +104,6 @@ class SummaryCoordinator(
     }
 
     /**
-     * Queue a background fold. Registers the shadow cut immediately and
-     * coalesces with any already-queued work so chatting mid-update does not
-     * stack duplicate LLM summary calls.
-     */
-    fun schedule(
-        conversationId: String,
-        settings: AppSettings,
-        characterId: String,
-        cutId: String?,
-        dropped: List<MessageEntity>,
-    ) {
-        if (dropped.isEmpty() && cutId == null) return
-        enqueue(conversationId, settings, characterId, cutId, dropped)
-        startDrainIfNeeded(conversationId)
-    }
-
-    /**
      * Queues the fold and registers the shadow cut without starting the LLM work.
      * Call before streaming so later turns do not rediscover the same overflow;
      * follow with [startDraining] once the reply is saved.
@@ -142,6 +116,17 @@ class SummaryCoordinator(
         dropped: List<MessageEntity>,
     ) {
         if (dropped.isEmpty() && cutId == null) return
+        if (isCoolingDown(conversationId, cutId)) {
+            logger.d(
+                LogCategory.SUMMARY,
+                "queue.cooldown",
+                fields = linkedMapOf(
+                    "conv" to conversationId.take(8),
+                    "cut" to (cutId != null),
+                ),
+            )
+            return
+        }
         enqueue(conversationId, settings, characterId, cutId, dropped)
     }
 
@@ -150,16 +135,39 @@ class SummaryCoordinator(
         startDrainIfNeeded(conversationId)
     }
 
+    private fun isCoolingDown(conversationId: String, cutId: String?): Boolean {
+        val cool = cooldowns[conversationId] ?: return false
+        val now = System.currentTimeMillis()
+        if (now >= cool.untilElapsedRealtime) {
+            cooldowns.remove(conversationId, cool)
+            return false
+        }
+        return cool.cutId == cutId || (cutId == null && cool.cutId == null)
+    }
+
     private fun enqueue(
         conversationId: String,
         settings: AppSettings,
         characterId: String,
         cutId: String?,
         dropped: List<MessageEntity>,
+        foldId: String = LlmRequestIds.next("f"),
+        preemptions: Int = 0,
+        chunkCache: Map<Int, String> = emptyMap(),
+        chunkMaxChars: Int = SummaryChunker.DEFAULT_MAX_CHARS,
     ) {
         queued.compute(conversationId) { _, existing ->
             if (existing == null) {
-                QueuedFold(settings, characterId, cutId, dropped)
+                QueuedFold(
+                    settings = settings,
+                    characterId = characterId,
+                    cutId = cutId,
+                    dropped = dropped,
+                    foldId = foldId,
+                    preemptions = preemptions,
+                    chunkCache = chunkCache,
+                    chunkMaxChars = chunkMaxChars,
+                )
             } else {
                 val mergedById = LinkedHashMap<String, MessageEntity>()
                 for (message in existing.dropped) mergedById[message.id] = message
@@ -167,9 +175,12 @@ class SummaryCoordinator(
                 QueuedFold(
                     settings = settings,
                     characterId = characterId,
-                    // Prefer the newest proposed cut; pendingSummaryWork validates it.
                     cutId = cutId ?: existing.cutId,
                     dropped = mergedById.values.toList(),
+                    foldId = existing.foldId,
+                    preemptions = maxOf(existing.preemptions, preemptions),
+                    chunkCache = existing.chunkCache + chunkCache,
+                    chunkMaxChars = minOf(existing.chunkMaxChars, chunkMaxChars),
                 )
             }
         }
@@ -182,8 +193,10 @@ class SummaryCoordinator(
             "queue",
             fields = linkedMapOf(
                 "conv" to conversationId.take(8),
+                "foldId" to (queued[conversationId]?.foldId ?: foldId),
                 "dropped" to dropped.size,
                 "cut" to (cutId != null),
+                "preempts" to preemptions,
             ),
         )
     }
@@ -199,49 +212,106 @@ class SummaryCoordinator(
                         val work = queued.remove(conversationId)
                             ?: return@withLock DrainOutcome.Idle
                         inFlight[conversationId] = work
-                        val ok = try {
-                            foldUnderLock(
-                                conversationId = conversationId,
-                                settings = work.settings,
-                                characterId = work.characterId,
-                                cutId = work.cutId,
-                                dropped = work.dropped,
-                            )
+                        val result = try {
+                            foldUnderLock(conversationId, work)
                         } finally {
                             inFlight.remove(conversationId)
                         }
-                        if (ok) {
-                            clearShadowIfCovered(conversationId)
-                            DrainOutcome.Continue
-                        } else if (attempt < MAX_RETRIES) {
-                            enqueue(
-                                conversationId,
-                                work.settings,
-                                work.characterId,
-                                work.cutId,
-                                work.dropped,
-                            )
-                            DrainOutcome.Retry
-                        } else {
-                            shadowCuts.remove(conversationId)
-                            queued.remove(conversationId)
-                            logger.w(
-                                LogCategory.SUMMARY,
-                                "giveup",
-                                fields = linkedMapOf(
-                                    "conv" to conversationId.take(8),
-                                    "attempt" to attempt,
-                                    "dropped" to work.dropped.size,
-                                ),
-                            )
-                            DrainOutcome.Idle
+                        when (result) {
+                            is FoldResult.Ok -> {
+                                clearShadowIfCovered(conversationId)
+                                cooldowns.remove(conversationId)
+                                DrainOutcome.Continue
+                            }
+                            is FoldResult.Preempted -> {
+                                val nextPreempts = work.preemptions + 1
+                                if (nextPreempts > InferenceLane.MAX_PREEMPTIONS_PER_FOLD) {
+                                    logger.w(
+                                        LogCategory.SUMMARY,
+                                        "preempt.limit",
+                                        fields = linkedMapOf(
+                                            "foldId" to work.foldId,
+                                            "preempts" to nextPreempts,
+                                        ),
+                                    )
+                                }
+                                enqueue(
+                                    conversationId = conversationId,
+                                    settings = work.settings,
+                                    characterId = work.characterId,
+                                    cutId = work.cutId,
+                                    dropped = work.dropped,
+                                    foldId = work.foldId,
+                                    preemptions = nextPreempts,
+                                    chunkCache = result.chunkCache.ifEmpty { work.chunkCache },
+                                    chunkMaxChars = work.chunkMaxChars,
+                                )
+                                DrainOutcome.Retry
+                            }
+                            is FoldResult.Failed -> {
+                                if (result.errorClass == LlmErrorClass.CONTEXT_EXCEEDED &&
+                                    work.chunkMaxChars > SummaryChunker.MIN_CHARS_ON_OVERFLOW
+                                ) {
+                                    val halved = (work.chunkMaxChars / 2)
+                                        .coerceAtLeast(SummaryChunker.MIN_CHARS_ON_OVERFLOW)
+                                    logger.w(
+                                        LogCategory.SUMMARY,
+                                        "rechunk",
+                                        fields = linkedMapOf(
+                                            "foldId" to work.foldId,
+                                            "from" to work.chunkMaxChars,
+                                            "to" to halved,
+                                        ),
+                                    )
+                                    enqueue(
+                                        conversationId = conversationId,
+                                        settings = work.settings,
+                                        characterId = work.characterId,
+                                        cutId = work.cutId,
+                                        dropped = work.dropped,
+                                        foldId = work.foldId,
+                                        preemptions = work.preemptions,
+                                        chunkCache = emptyMap(),
+                                        chunkMaxChars = halved,
+                                    )
+                                    DrainOutcome.Retry
+                                } else if (attempt < MAX_RETRIES) {
+                                    enqueue(
+                                        conversationId,
+                                        work.settings,
+                                        work.characterId,
+                                        work.cutId,
+                                        work.dropped,
+                                        foldId = work.foldId,
+                                        preemptions = work.preemptions,
+                                        chunkCache = work.chunkCache,
+                                        chunkMaxChars = work.chunkMaxChars,
+                                    )
+                                    DrainOutcome.Retry
+                                } else {
+                                    shadowCuts.remove(conversationId)
+                                    queued.remove(conversationId)
+                                    enterCooldown(conversationId, work.cutId, result.errorClass)
+                                    logger.w(
+                                        LogCategory.SUMMARY,
+                                        "giveup",
+                                        fields = linkedMapOf(
+                                            "conv" to conversationId.take(8),
+                                            "foldId" to work.foldId,
+                                            "attempt" to attempt,
+                                            "dropped" to work.dropped.size,
+                                            "errClass" to result.errorClass?.name,
+                                        ),
+                                    )
+                                    DrainOutcome.Idle
+                                }
+                            }
                         }
                     }
                     when (outcome) {
                         DrainOutcome.Idle -> break
                         DrainOutcome.Continue -> {
                             attempt = 0
-                            // Loop: another enqueue may have landed during the fold.
                         }
                         DrainOutcome.Retry -> {
                             attempt++
@@ -258,12 +328,23 @@ class SummaryCoordinator(
             } finally {
                 draining.remove(conversationId)
                 releaseIfIdle(conversationId)
-                // Race: register()/schedule() after we decided Idle but before clearing draining.
                 if (queued.containsKey(conversationId)) {
                     startDrainIfNeeded(conversationId)
                 }
             }
         }
+    }
+
+    private fun enterCooldown(
+        conversationId: String,
+        cutId: String?,
+        errorClass: LlmErrorClass?,
+    ) {
+        cooldowns[conversationId] = Cooldown(
+            cutId = cutId,
+            untilElapsedRealtime = System.currentTimeMillis() + COOLDOWN_MS,
+            errorClass = errorClass,
+        )
     }
 
     /** Drops the per-conversation mutex once nothing is pending (avoids a slow leak). */
@@ -292,6 +373,15 @@ class SummaryCoordinator(
 
     private enum class DrainOutcome { Idle, Continue, Retry }
 
+    private sealed class FoldResult {
+        data object Ok : FoldResult()
+        data class Preempted(val chunkCache: Map<Int, String> = emptyMap()) : FoldResult()
+        data class Failed(
+            val errorClass: LlmErrorClass? = null,
+            val chunkCache: Map<Int, String> = emptyMap(),
+        ) : FoldResult()
+    }
+
     private suspend fun clearShadowIfCovered(conversationId: String) {
         val shadow = shadowCuts[conversationId] ?: return
         val history = chatRepository.getMessagesSnapshot(conversationId)
@@ -303,34 +393,45 @@ class SummaryCoordinator(
 
     private suspend fun foldUnderLock(
         conversationId: String,
-        settings: AppSettings,
-        characterId: String,
-        cutId: String?,
-        dropped: List<MessageEntity>,
-    ): Boolean {
+        work: QueuedFold,
+    ): FoldResult {
         val currentCut = chatRepository.getSummaryCut(conversationId)
         val history = chatRepository.getMessagesSnapshot(conversationId)
         val pending = promptBuilder.pendingSummaryWork(
             history = history,
             currentCut = currentCut,
-            proposedCut = cutId,
-            dropped = dropped,
+            proposedCut = work.cutId,
+            dropped = work.dropped,
         )
         if (!pending.hasWork) {
-            // Already folded / nothing left — do not flash the busy indicator.
-            logger.d(LogCategory.SUMMARY, "skip", fields = mapOf("reason" to "noWork"))
-            return true
+            logger.d(
+                LogCategory.SUMMARY,
+                "skip",
+                fields = mapOf("foldId" to work.foldId, "reason" to "noWork"),
+            )
+            return FoldResult.Ok
         }
         val foldCut = pending.cutId ?: pending.dropped.lastOrNull()?.id
         _active.update { it + conversationId }
         try {
-            return chatRepository.applySummaryUpdate(
+            val outcome = chatRepository.applySummaryUpdate(
                 conversationId = conversationId,
-                settings = settings,
-                characterId = characterId,
+                settings = work.settings,
+                characterId = work.characterId,
                 newCutId = foldCut,
                 dropped = pending.dropped,
+                foldId = work.foldId,
+                chunkCache = work.chunkCache,
+                chunkMaxChars = work.chunkMaxChars,
+                inferenceLane = inferenceLane,
             )
+            return when (outcome.status) {
+                ChatRepository.SummaryStatus.OK -> FoldResult.Ok
+                ChatRepository.SummaryStatus.PREEMPTED ->
+                    FoldResult.Preempted(outcome.chunkCache)
+                ChatRepository.SummaryStatus.FAILED ->
+                    FoldResult.Failed(outcome.errorClass, outcome.chunkCache)
+            }
         } finally {
             _active.update { it - conversationId }
         }
@@ -339,5 +440,7 @@ class SummaryCoordinator(
     companion object {
         private const val MAX_RETRIES = 2
         private const val RETRY_BASE_DELAY_MS = 2_500L
+        /** After give-up, do not re-register the same cut for this long. */
+        private const val COOLDOWN_MS = 120_000L
     }
 }

@@ -70,13 +70,27 @@ data class GenerationParams(
 
 sealed interface ChatStreamEvent {
     data class Chunk(val text: String) : ChatStreamEvent
-    data class Done(val finishReason: String?) : ChatStreamEvent
+    data class Done(
+        val finishReason: String?,
+        val usage: LlmUsageStats? = null,
+        val reqId: String? = null,
+    ) : ChatStreamEvent
 }
 
 data class CompletionResult(
     val text: String,
     val finishReason: String?,
+    val usage: LlmUsageStats? = null,
+    val reqId: String? = null,
 )
+
+class LlmException(
+    message: String,
+    cause: Throwable? = null,
+    val errorClass: LlmErrorClass = LlmErrorClass.UNKNOWN,
+    val statusCode: Int? = null,
+    val reqId: String? = null,
+) : IOException(message, cause)
 
 class LlmClient(
     private val logger: AppLogger = AppLogger.noop(),
@@ -169,9 +183,14 @@ class LlmClient(
         model: String,
         messages: List<ChatMessageDto>,
         params: GenerationParams,
+        reqId: String = LlmRequestIds.next("c"),
     ): Result<CompletionResult> {
         val base = normalizeBaseUrl(baseUrl).getOrElse {
-            logger.w(LogCategory.NET, "complete.badUrl", fields = mapOf("error" to it.message))
+            logger.w(
+                LogCategory.NET,
+                "complete.badUrl",
+                fields = mapOf("reqId" to reqId, "error" to it.message),
+            )
             return Result.failure(it)
         }
         val requestBody = params.toRequest(model = model, messages = messages, stream = false)
@@ -183,6 +202,7 @@ class LlmClient(
             LogCategory.NET,
             "complete.start",
             fields = linkedMapOf(
+                "reqId" to reqId,
                 "host" to base,
                 "model" to model,
                 "slot" to params.idSlot,
@@ -204,16 +224,32 @@ class LlmClient(
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (!cont.isActive) return
+                    val errClass = LlmErrorClass.from(
+                        status = null,
+                        body = null,
+                        throwable = e,
+                    )
                     logger.e(
                         LogCategory.NET,
                         "complete.fail",
                         e,
                         fields = linkedMapOf(
+                            "reqId" to reqId,
+                            "errClass" to errClass.name,
                             "ms" to LogFormat.elapsedMs(startedAt),
                             "cancelled" to call.isCanceled(),
                         ),
                     )
-                    cont.resume(Result.failure(e))
+                    cont.resume(
+                        Result.failure(
+                            LlmException(
+                                message = e.message ?: "Completion failed",
+                                cause = e,
+                                errorClass = errClass,
+                                reqId = reqId,
+                            ),
+                        ),
+                    )
                 }
 
                 override fun onResponse(call: Call, response: Response) {
@@ -221,17 +257,27 @@ class LlmClient(
                         val body = it.body?.string().orEmpty()
                         val elapsedMs = LogFormat.elapsedMs(startedAt)
                         if (!it.isSuccessful) {
+                            val errClass = LlmErrorClass.from(it.code, body, null)
                             logger.e(
                                 LogCategory.NET,
                                 "complete.fail",
                                 fields = linkedMapOf(
+                                    "reqId" to reqId,
                                     "status" to it.code,
+                                    "errClass" to errClass.name,
                                     "ms" to elapsedMs,
-                                    "body" to LogFormat.oneLine(body, 200),
+                                    "bodyLen" to body.length,
                                 ),
                             )
                             cont.resume(
-                                Result.failure(IOException("HTTP ${it.code}: $body")),
+                                Result.failure(
+                                    LlmException(
+                                        message = "HTTP ${it.code}",
+                                        errorClass = errClass,
+                                        statusCode = it.code,
+                                        reqId = reqId,
+                                    ),
+                                ),
                             )
                             return
                         }
@@ -245,6 +291,8 @@ class LlmClient(
                             CompletionResult(
                                 text = text,
                                 finishReason = choice?.finishReason,
+                                usage = mergeUsageStats(parsed.usage, parsed.timings),
+                                reqId = reqId,
                             )
                         }.fold(
                             onSuccess = { result ->
@@ -252,18 +300,31 @@ class LlmClient(
                                     logger.w(
                                         LogCategory.NET,
                                         "complete.empty",
-                                        fields = mapOf("ms" to elapsedMs),
+                                        fields = linkedMapOf(
+                                            "reqId" to reqId,
+                                            "errClass" to LlmErrorClass.EMPTY.name,
+                                            "ms" to elapsedMs,
+                                        ),
                                     )
-                                    cont.resume(Result.failure(IOException("Empty completion")))
+                                    cont.resume(
+                                        Result.failure(
+                                            LlmException(
+                                                message = "Empty completion",
+                                                errorClass = LlmErrorClass.EMPTY,
+                                                reqId = reqId,
+                                            ),
+                                        ),
+                                    )
                                 } else {
                                     logger.i(
                                         LogCategory.NET,
                                         "complete.ok",
                                         fields = linkedMapOf(
+                                            "reqId" to reqId,
                                             "chars" to result.text.length,
                                             "finish" to result.finishReason,
                                             "ms" to elapsedMs,
-                                        ),
+                                        ) + (result.usage?.toLogFields() ?: emptyMap()),
                                     )
                                     cont.resume(Result.success(result))
                                 }
@@ -273,9 +334,22 @@ class LlmClient(
                                     LogCategory.NET,
                                     "complete.parseFail",
                                     err,
-                                    fields = mapOf("ms" to elapsedMs),
+                                    fields = linkedMapOf(
+                                        "reqId" to reqId,
+                                        "errClass" to LlmErrorClass.PARSE.name,
+                                        "ms" to elapsedMs,
+                                    ),
                                 )
-                                cont.resume(Result.failure(IOException(err.message, err)))
+                                cont.resume(
+                                    Result.failure(
+                                        LlmException(
+                                            message = err.message ?: "Parse failed",
+                                            cause = err,
+                                            errorClass = LlmErrorClass.PARSE,
+                                            reqId = reqId,
+                                        ),
+                                    ),
+                                )
                             },
                         )
                     }
@@ -290,9 +364,14 @@ class LlmClient(
         model: String,
         messages: List<ChatMessageDto>,
         params: GenerationParams,
+        reqId: String = LlmRequestIds.next("s"),
     ): Flow<ChatStreamEvent> = callbackFlow {
         val base = normalizeBaseUrl(baseUrl).getOrElse {
-            logger.w(LogCategory.NET, "sse.badUrl", fields = mapOf("error" to it.message))
+            logger.w(
+                LogCategory.NET,
+                "sse.badUrl",
+                fields = mapOf("reqId" to reqId, "error" to it.message),
+            )
             close(it)
             return@callbackFlow
         }
@@ -300,6 +379,7 @@ class LlmClient(
         var chunkCount = 0
         var streamedChars = 0
         var firstChunkMs = -1L
+        var lastUsage: LlmUsageStats? = null
         val requestBody = params.toRequest(model = model, messages = messages, stream = true)
         val payload = json.encodeToString(ChatCompletionRequest.serializer(), requestBody)
         val url = "$base/v1/chat/completions?autoload=true"
@@ -316,6 +396,7 @@ class LlmClient(
             LogCategory.NET,
             "sse.start",
             fields = linkedMapOf(
+                "reqId" to reqId,
                 "host" to base,
                 "model" to model,
                 "slot" to params.idSlot,
@@ -335,13 +416,15 @@ class LlmClient(
                 LogCategory.NET,
                 "sse.done",
                 fields = linkedMapOf(
+                    "reqId" to reqId,
                     "chunks" to chunkCount,
                     "chars" to streamedChars,
                     "finish" to finishReason,
+                    "ttftMs" to firstChunkMs.takeIf { it >= 0 },
                     "ms" to LogFormat.elapsedMs(startedAt),
-                ),
+                ) + (lastUsage?.toLogFields() ?: emptyMap()),
             )
-            trySend(ChatStreamEvent.Done(finishReason))
+            trySend(ChatStreamEvent.Done(finishReason, lastUsage, reqId))
             close()
         }
         val factory = EventSources.createFactory(client)
@@ -362,7 +445,10 @@ class LlmClient(
                     logger.d(
                         LogCategory.NET,
                         "sse.firstChunk",
-                        fields = mapOf("ttftMs" to firstChunkMs),
+                        fields = linkedMapOf(
+                            "reqId" to reqId,
+                            "ttftMs" to firstChunkMs,
+                        ),
                     )
                 }
                 try {
@@ -372,19 +458,21 @@ class LlmClient(
                     if (!reason.isNullOrBlank()) {
                         finishReason = reason
                     }
+                    mergeUsageStats(chunk.usage, chunk.timings)?.let { stats ->
+                        lastUsage = stats
+                    }
                     val content = choice?.delta?.content
                     if (!content.isNullOrEmpty()) {
                         streamedChars += content.length
                         trySend(ChatStreamEvent.Chunk(content))
                     }
                 } catch (_: Exception) {
-                    // Ignore malformed intermediate chunks
                     logger.w(
                         LogCategory.NET,
                         "sse.badChunk",
                         fields = linkedMapOf(
+                            "reqId" to reqId,
                             "len" to data.length,
-                            "head" to LogFormat.oneLine(data, 80),
                         ),
                     )
                 }
@@ -398,29 +486,35 @@ class LlmClient(
                 val body = response?.let { resp ->
                     runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
                 }.orEmpty()
+                val errClass = LlmErrorClass.from(response?.code, body, t)
                 val message = when {
-                    response != null && body.isNotBlank() ->
-                        "HTTP ${response.code}: $body"
-                    response != null ->
-                        "HTTP ${response.code}"
-                    !t?.message.isNullOrBlank() ->
-                        t!!.message!!
-                    else ->
-                        "Streaming failed"
+                    response != null -> "HTTP ${response.code}"
+                    !t?.message.isNullOrBlank() -> t!!.message!!
+                    else -> "Streaming failed"
                 }
                 logger.e(
                     LogCategory.NET,
                     "sse.fail",
                     t,
                     fields = linkedMapOf(
+                        "reqId" to reqId,
                         "status" to response?.code,
+                        "errClass" to errClass.name,
                         "chunks" to chunkCount,
                         "chars" to streamedChars,
                         "ms" to LogFormat.elapsedMs(startedAt),
-                        "body" to LogFormat.oneLine(body, 200),
+                        "bodyLen" to body.length,
                     ),
                 )
-                close(IOException(message, t))
+                close(
+                    LlmException(
+                        message = message,
+                        cause = t,
+                        errorClass = errClass,
+                        statusCode = response?.code,
+                        reqId = reqId,
+                    ),
+                )
             }
 
             override fun onClosed(eventSource: EventSource) {
@@ -434,6 +528,7 @@ class LlmClient(
                 LogCategory.NET,
                 "sse.close",
                 fields = linkedMapOf(
+                    "reqId" to reqId,
                     "completed" to completed,
                     "chunks" to chunkCount,
                     "chars" to streamedChars,
@@ -481,7 +576,13 @@ class LlmClient(
                         cont.resume(Result.success(body))
                     } else {
                         cont.resume(
-                            Result.failure(IOException("HTTP ${it.code} from $url: $body")),
+                            Result.failure(
+                                LlmException(
+                                    message = "HTTP ${it.code} from $url",
+                                    errorClass = LlmErrorClass.from(it.code, body, null),
+                                    statusCode = it.code,
+                                ),
+                            ),
                         )
                     }
                 }

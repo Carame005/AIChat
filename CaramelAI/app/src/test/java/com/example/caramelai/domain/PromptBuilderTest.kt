@@ -663,6 +663,32 @@ class PromptBuilderTest {
     }
 
     @Test
+    fun stripLeakedOocRemovesTrailingPsShortReplyCue() {
+        val leaked = """
+            *Her eyes sparkled mischievously as she leaned closer, her voice dropping to a sultry whisper.*
+            "Then let me show you just how delicious this can get..."
+
+            **P.S.: The user's last message is just an acknowledgment (like "okay" or "mmh"). Treat it as a response to my previous offer and continue building on that moment rather than starting a new topic.**
+        """.trimIndent()
+        val cleaned = builder.stripLeakedOoc(leaked)
+        assertTrue(cleaned.contains("how delicious this can get"))
+        assertFalse(cleaned.contains("P.S."))
+        assertFalse(cleaned.contains("acknowledgment"))
+        assertFalse(cleaned.contains("starting a new topic"))
+    }
+
+    @Test
+    fun stripLeakedOocRemovesUnlabeledAckMetaParagraph() {
+        val leaked = """
+            *She nods once and waits.*
+
+            The user's last message is a short acknowledgment or reaction. Treat it as responding to YOUR immediately previous message — stay on that beat.
+        """.trimIndent()
+        val cleaned = builder.stripLeakedOoc(leaked)
+        assertEquals("*She nods once and waits.*", cleaned)
+    }
+
+    @Test
     fun detectsShortAndAmbiguousReplies() {
         assertTrue(builder.isShortOrAmbiguousReply("okay"))
         assertTrue(builder.isShortOrAmbiguousReply("OK"))
@@ -889,5 +915,180 @@ class PromptBuilderTest {
             explicitNulls = false
         }.encodeToString(ChatCompletionRequest.serializer(), request)
         assertFalse(json.contains("\"id_slot\""))
+    }
+
+    @Test
+    fun systemPrefixAppearsAtTopOfSystemMessage() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(MessageEntity("1", "c", MessageRole.USER, "Hi"))
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 512,
+            systemPrefix = "INTENSE PREFIX for {{char}}",
+        )
+        val system = messages.first()
+        assertEquals(MessageRole.SYSTEM, system.role)
+        assertTrue(system.content.startsWith("INTENSE PREFIX for Ganyu"))
+        assertTrue(system.content.contains("You are Ganyu"))
+    }
+
+    @Test
+    fun postHistoryNoteSitsImmediatelyBeforeLastUserTurn() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity("1", "c", MessageRole.USER, "Hello"),
+            MessageEntity("2", "c", MessageRole.ASSISTANT, "Hi there"),
+            MessageEntity("3", "c", MessageRole.USER, "What next?"),
+        )
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 512,
+            postHistoryNote = "DEPTH1 for {{user}}",
+        )
+        val afterSystem = messages.drop(1)
+        val lastUserIndex = afterSystem.indexOfLast {
+            it.role == MessageRole.USER && it.content.contains("What next?")
+        }
+        assertTrue(lastUserIndex > 0)
+        // After normalizeAlternatingRoles, the note may be merged into the same user
+        // block as standing notes, but it must appear before the final user text.
+        val beforeLastUser = afterSystem.take(lastUserIndex).joinToString("\n") { it.content }
+        val lastUserBlock = afterSystem[lastUserIndex].content
+        assertTrue(
+            beforeLastUser.contains("DEPTH1 for Carlos") ||
+                lastUserBlock.indexOf("DEPTH1 for Carlos") <
+                lastUserBlock.indexOf("What next?"),
+        )
+        assertFalse(afterSystem.last().content.contains("DEPTH1 for Carlos") &&
+            !afterSystem.last().content.contains("What next?"))
+    }
+
+    @Test
+    fun postHistoryNoteBeforeActionCuesOnContinue() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity("1", "c", MessageRole.USER, "Hello"),
+            MessageEntity("2", "c", MessageRole.ASSISTANT, "Continuing the scene."),
+        )
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 512,
+            continueMode = true,
+            postHistoryNote = "KEEP TONE INTENSE",
+        )
+        val joined = messages.joinToString("\n") { it.content }
+        assertTrue(joined.contains("KEEP TONE INTENSE"))
+        val intenseIdx = joined.indexOf("KEEP TONE INTENSE")
+        val continueIdx = joined.indexOf("KEEP TALKING")
+        assertTrue(continueIdx >= 0)
+        assertTrue(intenseIdx < continueIdx)
+    }
+
+    @Test
+    fun blankPresetTextsChangeNothing() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(MessageEntity("1", "c", MessageRole.USER, "Hi"))
+        val baseline = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 512,
+        )
+        val withBlanks = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 512,
+            systemPrefix = "   ",
+            postHistoryNote = "\n\t",
+        )
+        assertEquals(baseline.map { it.role to it.content }, withBlanks.map { it.role to it.content })
+    }
+
+    @Test
+    fun largePresetTextsShrinkHistoryBudget() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = (1..40).map { i ->
+            val role = if (i % 2 == 1) MessageRole.USER else MessageRole.ASSISTANT
+            MessageEntity(
+                id = i.toString(),
+                conversationId = "c",
+                role = role,
+                content = "Turn $i: " + "word ".repeat(80),
+            )
+        }
+        val hugePrefix = "PREFIX ".repeat(400)
+        val hugeNote = "NOTE ".repeat(400)
+        val result = builder.buildDetailed(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 4096,
+            maxTokens = 256,
+            systemPrefix = hugePrefix,
+            postHistoryNote = hugeNote,
+            softTargetRatio = 1.0f,
+        )
+        val totalEstimate = result.messages.sumOf { builder.estimateTokens(it.content) + 8 }
+        assertTrue(totalEstimate <= 4096 - 256 + 200) // small estimation slack
+        assertTrue(result.messages.first().content.startsWith("PREFIX "))
+        assertTrue(result.messages.any { it.content.contains("NOTE ") })
+    }
+
+    @Test
+    fun withPresetOverridesSamplersOnly() {
+        val base = GenerationParams(
+            temperature = 1.0f,
+            topP = 1.0f,
+            topK = 40,
+            minP = 0.08f,
+            repeatPenalty = 1.02f,
+            maxTokens = 512,
+            dryMultiplier = 0.8f,
+            dryBase = 1.5f,
+            dryAllowedLength = 4,
+            xtcProbability = 0.5f,
+            idSlot = 0,
+        )
+        val overridden = base.withPreset(RoleplayPreset.INTENSE)
+        assertEquals(1.05f, overridden.temperature, 0.001f)
+        assertEquals(0.08f, overridden.minP, 0.001f)
+        assertEquals(0.96f, overridden.topP, 0.001f)
+        assertEquals(1.11f, overridden.repeatPenalty, 0.001f)
+        assertEquals(0.6f, overridden.dryMultiplier, 0.001f)
+        assertEquals(RoleplayPreset.DRY_BASE, overridden.dryBase, 0.001f)
+        assertEquals(RoleplayPreset.DRY_ALLOWED_LENGTH, overridden.dryAllowedLength)
+        assertEquals(40, overridden.topK)
+        assertEquals(0.5f, overridden.xtcProbability, 0.001f)
+        assertEquals(0, overridden.idSlot)
+    }
+
+    @Test
+    fun summaryParamsIgnoreIntensePreset() {
+        val summary = ChatRepository.summaryGenerationParams(400)
+        assertEquals(ChatRepository.SUMMARY_TEMPERATURE, summary.temperature, 0.001f)
+        assertEquals(0.25f, summary.temperature, 0.001f)
+        assertEquals(0f, summary.dryMultiplier, 0.001f)
+        assertEquals(1, summary.idSlot)
+        // Even if we apply INTENSE afterward, chat code must not; assert helper stays neutral.
+        assertTrue(summary.temperature < RoleplayPreset.INTENSE.temperature)
+        assertTrue(summary.minP != RoleplayPreset.INTENSE.minP || summary.topP != RoleplayPreset.INTENSE.topP)
     }
 }

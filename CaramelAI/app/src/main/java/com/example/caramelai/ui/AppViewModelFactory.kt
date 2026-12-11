@@ -63,6 +63,7 @@ class AppViewModelFactory(
                     personaRepository = container.personaRepository,
                     settingsRepository = container.settingsRepository,
                     summaryCoordinator = container.summaryCoordinator,
+                    inferenceLane = container.inferenceLane,
                     logger = container.logger,
                 ) as T
 

@@ -60,6 +60,8 @@ data class ConversationEntity(
     val pinnedMemory: String = "",
     /** Last summary cleared by edit/delete before the cut (restore safety net). */
     val previousSummary: String = "",
+    /** When true, chat generations use the INTENSE roleplay preset. */
+    val useDarkPreset: Boolean = false,
 )
 
 @Entity(

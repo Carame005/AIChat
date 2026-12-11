@@ -24,6 +24,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -182,6 +183,65 @@ fun SettingsScreen(
                             minLines = 4,
                             maxLines = 10,
                             modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
+                Text(
+                    stringResource(R.string.settings_intense_preset),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                CaramelCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            stringResource(R.string.settings_intense_preset_hint),
+                            color = colors.muted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                stringResource(R.string.settings_intense_default),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                            )
+                            Switch(
+                                checked = settings.darkPresetDefault,
+                                onCheckedChange = { enabled ->
+                                    viewModel.update { it.copy(darkPresetDefault = enabled) }
+                                },
+                            )
+                        }
+                        CaramelTextField(
+                            value = text.intenseSystemPrefix,
+                            onValueChange = viewModel::updateIntenseSystemPrefix,
+                            placeholder = stringResource(R.string.settings_intense_system_placeholder),
+                            minLines = 3,
+                            maxLines = 8,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            stringResource(R.string.settings_intense_system_label),
+                            color = colors.muted,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        CaramelTextField(
+                            value = text.intensePostHistory,
+                            onValueChange = viewModel::updateIntensePostHistory,
+                            placeholder = stringResource(R.string.settings_intense_post_placeholder),
+                            minLines = 3,
+                            maxLines = 8,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            stringResource(R.string.settings_intense_post_label),
+                            color = colors.muted,
+                            style = MaterialTheme.typography.labelSmall,
                         )
                     }
                 }

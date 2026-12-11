@@ -32,6 +32,8 @@ class PromptBuilder {
         pinnedMemory: String = "",
         summaryUpToMessageId: String? = null,
         strengthenStyleNote: Boolean = false,
+        systemPrefix: String = "",
+        postHistoryNote: String = "",
     ): List<ChatMessageDto> = buildDetailed(
         character = character,
         history = history,
@@ -47,6 +49,8 @@ class PromptBuilder {
         pinnedMemory = pinnedMemory,
         summaryUpToMessageId = summaryUpToMessageId,
         strengthenStyleNote = strengthenStyleNote,
+        systemPrefix = systemPrefix,
+        postHistoryNote = postHistoryNote,
     ).messages
 
     fun buildDetailed(
@@ -66,16 +70,24 @@ class PromptBuilder {
         strengthenStyleNote: Boolean = false,
         softTargetRatio: Float = HISTORY_SOFT_TARGET_RATIO,
         continueRejectedOpening: String? = null,
+        systemPrefix: String = "",
+        postHistoryNote: String = "",
     ): PromptBuildResult {
         val userName = persona?.name?.takeIf { it.isNotBlank() } ?: fallbackUserName
         val includeExamples = history.size < EXAMPLE_DIALOGUE_MESSAGE_LIMIT
-        val system = buildSystemPrompt(
+        val baseSystem = buildSystemPrompt(
             character = character,
             persona = persona,
             userName = userName,
             globalBehavior = globalBehavior,
             includeExampleDialogue = includeExamples,
         )
+        val prefix = systemPrefix.trim()
+        val system = if (prefix.isNotEmpty()) {
+            applyPlaceholders(prefix, character.name, userName) + "\n\n" + baseSystem
+        } else {
+            baseSystem
+        }
         val systemTokens = estimateTokens(system)
         val reservedForReply = maxTokens
         val remainingAfterSystem = contextSize - reservedForReply - systemTokens
@@ -143,9 +155,16 @@ class PromptBuilder {
 
         val standingBlock = joinStandingNotes(character.name, standingNotes)
         val memoryBlock = buildMemoryBlock(summary, pinnedMemory)
+        val presetNoteRaw = postHistoryNote.trim()
+        val presetNote = if (presetNoteRaw.isNotEmpty()) {
+            applyPlaceholders(presetNoteRaw, character.name, userName)
+        } else {
+            ""
+        }
         val notesCost = estimateTokens(standingBlock) + 8 +
             actionNotes.sumOf { estimateTokens(it) + 8 } +
-            (memoryBlock?.let { estimateTokens(it) + 8 } ?: 0)
+            (memoryBlock?.let { estimateTokens(it) + 8 } ?: 0) +
+            if (presetNote.isNotEmpty()) estimateTokens(presetNote) + 8 else 0
         val historyBudget = (remainingAfterSystem - notesCost)
             .coerceAtLeast(MIN_HISTORY_BUDGET)
 
@@ -168,6 +187,11 @@ class PromptBuilder {
         }.toMutableList()
 
         val standingDto = ChatMessageDto(role = MessageRole.USER, content = standingBlock)
+        val presetDto = if (presetNote.isNotEmpty()) {
+            ChatMessageDto(role = MessageRole.USER, content = presetNote)
+        } else {
+            null
+        }
         val lastUserIndex = chatMessages.indexOfLast { it.role == MessageRole.USER }
         // Only bury notes under the latest user turn when that turn is last in history.
         // If history ends on assistant, notes must trail so the prompt still ends on user.
@@ -182,11 +206,22 @@ class PromptBuilder {
             )
         }
         if (insertBeforeUser) {
-            if (memoryDto != null) chatMessages.add(lastUserIndex, memoryDto)
-            chatMessages.add(lastUserIndex + if (memoryDto != null) 1 else 0, standingDto)
+            var insertAt = lastUserIndex
+            if (memoryDto != null) {
+                chatMessages.add(insertAt, memoryDto)
+                insertAt++
+            }
+            chatMessages.add(insertAt, standingDto)
+            insertAt++
+            // Depth-1: immediately before the final user message.
+            if (presetDto != null) {
+                chatMessages.add(insertAt, presetDto)
+            }
         } else {
             if (memoryDto != null) chatMessages += memoryDto
             chatMessages += standingDto
+            // Continue / assistant-ended: after standing notes, before action cues.
+            if (presetDto != null) chatMessages += presetDto
         }
         for (note in actionNotes) {
             chatMessages += ChatMessageDto(role = MessageRole.USER, content = note)
@@ -882,7 +917,8 @@ class PromptBuilder {
 
     /**
      * Removes leaked prompt meta the model sometimes echoes: `(OOC:...)`,
-     * `[Notes for ...]` blocks, and similar self-critique tails.
+     * `[Notes for ...]` blocks, trailing `P.S.:` cue paraphrases, and similar
+     * self-critique tails.
      */
     fun stripLeakedOoc(content: String): String {
         if (content.isEmpty()) return content
@@ -891,7 +927,40 @@ class PromptBuilder {
         result = stripParentheticalOocBlocks(result)
         // Bare "OOC:" line without wrapping parens.
         result = result.replace(BARE_OOC_LINE, "")
+        result = stripTrailingMetaPs(result)
+        result = stripTrailingMetaParagraphs(result)
         return result.trimEnd().trimEnd('\n').trimEnd()
+    }
+
+    /**
+     * Drops a trailing `P.S.:` / `PS:` / `**P.S.:**` block (often a paraphrased
+     * short-reply anchor cue the model pasted into the reply).
+     */
+    private fun stripTrailingMetaPs(text: String): String {
+        val match = TRAILING_PS_BLOCK.find(text) ?: return text
+        return text.substring(0, match.range.first).trimEnd()
+    }
+
+    /**
+     * Drops a final paragraph that clearly restates OOC / short-reply meta
+     * ("user's last message is just an acknowledgment…") even without a P.S. label.
+     */
+    private fun stripTrailingMetaParagraphs(text: String): String {
+        val trimmed = text.trimEnd()
+        if (trimmed.isEmpty()) return trimmed
+        val split = trimmed.split(PARAGRAPH_SPLIT)
+        if (split.size < 2) return trimmed
+        val last = split.last().trim()
+        if (!looksLikeLeakedPromptMeta(last)) return trimmed
+        return split.dropLast(1).joinToString("\n\n").trimEnd()
+    }
+
+    private fun looksLikeLeakedPromptMeta(paragraph: String): Boolean {
+        val lower = paragraph.lowercase()
+        if (lower.length > MAX_META_PARAGRAPH_CHARS) return false
+        val hasAckCue = META_ACK_PHRASES.any { it in lower }
+        val hasDirective = META_DIRECTIVE_PHRASES.any { it in lower }
+        return hasAckCue && hasDirective
     }
 
     private fun stripParentheticalOocBlocks(text: String): String {
@@ -1189,6 +1258,34 @@ class PromptBuilder {
         private val BARE_OOC_LINE = Regex(
             """(?m)^\s*OOC\s*:.*$""",
             RegexOption.IGNORE_CASE,
+        )
+        /** Trailing P.S. / PS block, optionally markdown-bolded, to end of string. */
+        private val TRAILING_PS_BLOCK = Regex(
+            """\s*(?:\*{1,2})?\s*P\.?\s*S\.?\s*:.*\z""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        private val PARAGRAPH_SPLIT = Regex("""\n\s*\n""")
+        private const val MAX_META_PARAGRAPH_CHARS = 600
+        private val META_ACK_PHRASES = listOf(
+            "user's last message is just an acknowledgment",
+            "user's last message is a short acknowledgment",
+            "last message is just an acknowledgment",
+            "last message is a short acknowledgment",
+            "short acknowledgment or reaction",
+            "like \"okay\" or \"mmh\"",
+            "like \"okay\" or \"mmm\"",
+            "el último mensaje del usuario es solo un reconocimiento",
+            "el último mensaje del usuario es un reconocimiento",
+        )
+        private val META_DIRECTIVE_PHRASES = listOf(
+            "treat it as",
+            "continue building on that moment",
+            "rather than starting a new topic",
+            "do not reopen an older topic",
+            "stay on that beat",
+            "responding to your immediately previous",
+            "trátalo como",
+            "no abras un tema",
         )
     }
 }

@@ -7,6 +7,8 @@ import com.example.caramelai.data.db.MessageRole
 object SummaryChunker {
     /** Large enough that typical folds fit in one LLM call (faster, ends on latest beats). */
     const val DEFAULT_MAX_CHARS = 6000
+    /** Floor when re-chunking after a context-exceeded error. */
+    const val MIN_CHARS_ON_OVERFLOW = 1500
 
     fun chunk(
         dropped: List<MessageEntity>,

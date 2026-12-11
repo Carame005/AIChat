@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.caramelai.data.db.CharacterEntity
 import com.example.caramelai.data.db.ConversationEntity
+import com.example.caramelai.data.settings.SettingsRepository
 import com.example.caramelai.domain.CharacterRepository
 import com.example.caramelai.domain.ChatRepository
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -11,6 +12,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -18,6 +20,7 @@ class ConversationListViewModel(
     private val characterId: String,
     characterRepository: CharacterRepository,
     private val chatRepository: ChatRepository,
+    private val settingsRepository: SettingsRepository,
 ) : ViewModel() {
     val character: StateFlow<CharacterEntity?> =
         characterRepository.observeById(characterId)
@@ -32,7 +35,12 @@ class ConversationListViewModel(
 
     fun createChat() {
         viewModelScope.launch {
-            val conversation = chatRepository.createConversation(characterId)
+            val settings = settingsRepository.settings.first()
+            val conversation = chatRepository.createConversation(
+                characterId = characterId,
+                personaId = settings.defaultPersonaId,
+                useDarkPreset = settings.darkPresetDefault,
+            )
             _events.emit(ConversationListEvent.OpenChat(conversation.id))
         }
     }

@@ -35,6 +35,8 @@ data class SettingsTextState(
     val apiKey: String = "",
     val userName: String = "",
     val globalBehavior: String = "",
+    val intenseSystemPrefix: String = "",
+    val intensePostHistory: String = "",
     val seeded: Boolean = false,
 )
 
@@ -87,6 +89,8 @@ class SettingsViewModel(
                         apiKey = current.apiKey,
                         userName = current.userName,
                         globalBehavior = current.globalBehavior,
+                        intenseSystemPrefix = current.intenseSystemPrefix,
+                        intensePostHistory = current.intensePostHistory,
                         seeded = true,
                     )
                 }
@@ -99,6 +103,10 @@ class SettingsViewModel(
     fun updateApiKey(value: String) = updateText { it.copy(apiKey = value) }
     fun updateUserName(value: String) = updateText { it.copy(userName = value) }
     fun updateGlobalBehavior(value: String) = updateText { it.copy(globalBehavior = value) }
+    fun updateIntenseSystemPrefix(value: String) =
+        updateText { it.copy(intenseSystemPrefix = value) }
+    fun updateIntensePostHistory(value: String) =
+        updateText { it.copy(intensePostHistory = value) }
 
     fun selectModel(modelId: String) {
         viewModelScope.launch {
@@ -182,6 +190,8 @@ class SettingsViewModel(
                 apiKey = draft.apiKey,
                 userName = draft.userName,
                 globalBehavior = draft.globalBehavior,
+                intenseSystemPrefix = draft.intenseSystemPrefix,
+                intensePostHistory = draft.intensePostHistory,
             )
         }
     }

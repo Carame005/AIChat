@@ -25,3 +25,6 @@ server/LICENSE-LLVM-OpenMP
 
 # Leftover / empty
 Backend/
+
+# Cursor local knowledge & rules
+.cursor/

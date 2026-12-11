@@ -140,6 +140,14 @@
     <string name="settings_global_behavior">Comportamiento global</string>
     <string name="settings_global_behavior_hint">Instrucciones que se aplican a todos los chats. Úsalo para orientar el tono general (romántico, NSFW, SFW, más corto, etc.).</string>
     <string name="settings_global_behavior_placeholder">Ej.: Inclina la historia hacia lo romántico y acepta contenido NSFW si el usuario lo inicia. Mantén el personaje coherente.</string>
+    <string name="settings_intense_preset">Preset de tono intenso</string>
+    <string name="settings_intense_preset_hint">Texto personalizado que solo se inyecta cuando un chat tiene Intenso activado. Admite {{char}} y {{user}}. Los samplers (temp/min_p/top_p/repeat/DRY) se sobrescriben solos; deja los textos vacíos si solo quieres cambiar el muestreo.</string>
+    <string name="settings_intense_default">Activado por defecto en chats nuevos</string>
+    <string name="settings_intense_system_label">Prefijo de sistema (al inicio del system prompt)</string>
+    <string name="settings_intense_system_placeholder">Instrucciones opcionales al inicio del system prompt…</string>
+    <string name="settings_intense_post_label">Nota en profundidad 1 (justo antes del último mensaje del usuario)</string>
+    <string name="settings_intense_post_placeholder">Nota opcional cerca de la generación…</string>
+    <string name="chat_intense_preset">Intenso</string>
     <string name="settings_generation">Generación</string>
     <string name="settings_temperature">Temperature</string>
     <string name="settings_temperature_desc">Controla la creatividad. Más alto = respuestas más creativas e impredecibles; más bajo = más coherentes y repetitivas.</string>

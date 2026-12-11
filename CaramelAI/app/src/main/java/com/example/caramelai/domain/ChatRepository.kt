@@ -16,8 +16,13 @@ import com.example.caramelai.data.remote.ChatMessageDto
 import com.example.caramelai.data.remote.ChatStreamEvent
 import com.example.caramelai.data.remote.GenerationParams
 import com.example.caramelai.data.remote.LlmClient
+import com.example.caramelai.data.remote.LlmErrorClass
+import com.example.caramelai.data.remote.LlmException
+import com.example.caramelai.data.remote.LlmRequestIds
 import com.example.caramelai.data.settings.AppSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
@@ -32,7 +37,18 @@ class ChatRepository(
     private val promptBuilder: PromptBuilder,
     private val database: AppDatabase,
     private val logger: AppLogger = AppLogger.noop(),
+    private val contextBudget: ContextBudgetManager = ContextBudgetManager(logger),
+    private val inferenceLane: InferenceLane = InferenceLane(logger),
 ) {
+    enum class SummaryStatus { OK, FAILED, PREEMPTED }
+
+    data class SummaryOutcome(
+        val status: SummaryStatus,
+        val errorClass: LlmErrorClass? = null,
+        val chunkCache: Map<Int, String> = emptyMap(),
+    ) {
+        val ok: Boolean get() = status == SummaryStatus.OK
+    }
     fun observeConversations(characterId: String): Flow<List<ConversationEntity>> =
         conversationDao.observeByCharacter(characterId)
 
@@ -45,6 +61,7 @@ class ChatRepository(
     suspend fun createConversation(
         characterId: String,
         personaId: String? = null,
+        useDarkPreset: Boolean = false,
     ): ConversationEntity {
         val character = characterRepository.getById(characterId)
             ?: error("Character not found")
@@ -56,6 +73,7 @@ class ChatRepository(
             personaId = personaId,
             createdAt = now,
             updatedAt = now,
+            useDarkPreset = useDarkPreset,
         )
         conversationDao.upsert(conversation)
         if (character.greeting.isNotBlank()) {
@@ -75,9 +93,10 @@ class ChatRepository(
     suspend fun findOrCreateLatestConversation(
         characterId: String,
         defaultPersonaId: String? = null,
+        useDarkPreset: Boolean = false,
     ): ConversationEntity {
         return conversationDao.getLatestForCharacter(characterId)
-            ?: createConversation(characterId, defaultPersonaId)
+            ?: createConversation(characterId, defaultPersonaId, useDarkPreset)
     }
 
     suspend fun deleteConversation(id: String) {
@@ -88,6 +107,14 @@ class ChatRepository(
         conversationDao.updatePersona(
             id = conversationId,
             personaId = personaId,
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
+
+    suspend fun setDarkPreset(conversationId: String, enabled: Boolean) {
+        conversationDao.updateDarkPreset(
+            id = conversationId,
+            enabled = enabled,
             updatedAt = System.currentTimeMillis(),
         )
     }
@@ -304,6 +331,7 @@ class ChatRepository(
             summaryUpToMessageId = if (keepSummary) branchedSummaryCut else null,
             pinnedMemory = source.pinnedMemory,
             previousSummary = "",
+            useDarkPreset = source.useDarkPreset,
         )
         conversationDao.upsert(branched)
         val copies = kept.mapIndexed { index, message ->
@@ -321,6 +349,9 @@ class ChatRepository(
         val events: Flow<ChatStreamEvent>,
         val newSummaryUpToMessageId: String?,
         val droppedForSummary: List<MessageEntity>,
+        val estTokens: Int = 0,
+        val reqId: String? = null,
+        val modelId: String? = null,
     )
 
     fun streamReply(
@@ -392,12 +423,19 @@ class ChatRepository(
             else -> latestDbCut
         }
 
+        val useDarkPreset = conversation?.useDarkPreset == true
+        val activePreset = if (useDarkPreset) {
+            RoleplayPreset.intense(settings)
+        } else {
+            null
+        }
+        val budgetedContext = settings.budgetedContextSize()
         val built = promptBuilder.buildDetailed(
             character = character,
             history = history,
             persona = persona,
             fallbackUserName = settings.userName,
-            contextSize = settings.effectiveContextSize(),
+            contextSize = budgetedContext,
             maxTokens = settings.maxTokens,
             continueMode = continueMode,
             globalBehavior = settings.globalBehavior,
@@ -409,6 +447,8 @@ class ChatRepository(
             strengthenStyleNote = strengthenStyleNote,
             softTargetRatio = 1.0f,
             continueRejectedOpening = continueRejectedOpening,
+            systemPrefix = activePreset?.systemPrefix.orEmpty(),
+            postHistoryNote = activePreset?.postHistoryDepth1.orEmpty(),
         )
 
         // Hard overflow: fold in the background when warranted. The prompt keeps the
@@ -445,41 +485,53 @@ class ChatRepository(
 
         val revising = !revisionInstruction.isNullOrBlank()
         val regenerating = avoidTexts.isNotEmpty() && !revising
-        val params = GenerationParams(
-            temperature = when {
-                // Instruction-following needs lower entropy than free regen.
-                revising -> (settings.temperature * 0.7f).coerceIn(0.45f, 0.85f)
-                regenerating -> (settings.temperature + 0.15f).coerceAtMost(1.5f)
-                else -> settings.temperature
-            },
+        // Base samplers from Settings; INTENSE overrides the five fields + dryBase/length.
+        // Regen/revise adjustments still apply on top of that base.
+        val baseParams = GenerationParams(
+            temperature = settings.temperature,
             topP = settings.topP,
             topK = settings.topK,
             minP = settings.minP,
             repeatPenalty = settings.repeatPenalty,
             maxTokens = settings.maxTokens,
             repeatLastN = settings.repeatLastN,
-            dryMultiplier = when {
-                revising -> (settings.dryMultiplier * 0.5f).coerceAtLeast(0f)
-                regenerating -> (settings.dryMultiplier + 0.2f).coerceAtMost(2.0f)
-                else -> settings.dryMultiplier
-            },
+            dryMultiplier = settings.dryMultiplier,
             dryBase = settings.dryBase,
             dryAllowedLength = settings.dryAllowedLength,
             dryPenaltyLastN = settings.dryPenaltyLastN,
-            xtcProbability = if (revising) {
-                (settings.xtcProbability * 0.5f).coerceAtLeast(0f)
-            } else {
-                settings.xtcProbability
-            },
+            xtcProbability = settings.xtcProbability,
             xtcThreshold = settings.xtcThreshold,
             idSlot = LlmClient.CHAT_SLOT,
+        ).let { if (activePreset != null) it.withPreset(activePreset) else it }
+        val params = baseParams.copy(
+            temperature = when {
+                // Instruction-following needs lower entropy than free regen.
+                revising -> (baseParams.temperature * 0.7f).coerceIn(0.45f, 0.85f)
+                regenerating -> (baseParams.temperature + 0.15f).coerceAtMost(1.5f)
+                else -> baseParams.temperature
+            },
+            dryMultiplier = when {
+                revising -> (baseParams.dryMultiplier * 0.5f).coerceAtLeast(0f)
+                regenerating -> (baseParams.dryMultiplier + 0.2f).coerceAtMost(2.0f)
+                else -> baseParams.dryMultiplier
+            },
+            xtcProbability = if (revising) {
+                (baseParams.xtcProbability * 0.5f).coerceAtLeast(0f)
+            } else {
+                baseParams.xtcProbability
+            },
         )
+        val modelId = com.example.caramelai.data.remote.LlmModels.normalizeId(settings.modelId)
+        val rawEstTokens = plan.messages.sumOf { promptBuilder.estimateTokens(it.content) + 8 }
+        val estTokens = contextBudget.calibrateEstimate(modelId, rawEstTokens)
+        val reqId = LlmRequestIds.next("s")
         val events = llmClient.streamChat(
             baseUrl = settings.baseUrl,
             apiKey = settings.apiKey,
-            model = com.example.caramelai.data.remote.LlmModels.normalizeId(settings.modelId),
+            model = modelId,
             messages = plan.messages,
             params = params,
+            reqId = reqId,
         )
         val mode = when {
             revising -> "revise"
@@ -491,29 +543,32 @@ class ChatRepository(
             LogCategory.PROMPT,
             "prompt.build",
             fields = linkedMapOf(
+                "reqId" to reqId,
                 "hist" to history.size,
                 "out" to plan.messages.size,
                 "chars" to plan.messages.sumOf { it.content.length },
+                "estTokens" to estTokens,
+                "rawEst" to rawEstTokens,
                 "drop" to plan.droppedForSummary.size,
                 "trunc" to built.recentTruncated,
                 "fold" to (plan.newSummaryUpToMessageId != null),
                 "mode" to mode,
                 "avoid" to avoidTexts.size,
-                "ctx" to settings.effectiveContextSize(),
+                "ctx" to budgetedContext,
+                "ctxRaw" to settings.effectiveContextSize(),
+                "margin" to settings.contextSafetyMargin,
                 "maxTokens" to settings.maxTokens,
+                "overlap" to inferenceLane.isChatActive,
+                "preset" to if (useDarkPreset) "intense" else "standard",
             ),
         )
-        plan.messages.lastOrNull()?.let { tail ->
-            logger.d(
-                LogCategory.PROMPT,
-                "prompt.tail",
-                fields = linkedMapOf("role" to tail.role, "text" to logger.preview(tail.content)),
-            )
-        }
         StreamReplyPlan(
             events = events,
             newSummaryUpToMessageId = plan.newSummaryUpToMessageId,
             droppedForSummary = plan.droppedForSummary,
+            estTokens = estTokens,
+            reqId = reqId,
+            modelId = modelId,
         )
     }
 
@@ -556,8 +611,7 @@ class ChatRepository(
     /**
      * Folds [dropped] into the conversation summary after a block trim.
      * Safe to call after the user-facing reply is already saved.
-     * Returns false if summarization failed or the cut was invalidated mid-flight
-     * (so the cut point is left untouched for a later retry).
+     * Does not write on failure/preemption so the previous summary stays valid.
      */
     suspend fun applySummaryUpdate(
         conversationId: String,
@@ -565,30 +619,36 @@ class ChatRepository(
         characterId: String,
         newCutId: String?,
         dropped: List<MessageEntity>,
-    ): Boolean {
-        if (dropped.isEmpty() && newCutId == null) return true
+        foldId: String = LlmRequestIds.next("f"),
+        chunkCache: Map<Int, String> = emptyMap(),
+        chunkMaxChars: Int = SummaryChunker.DEFAULT_MAX_CHARS,
+        inferenceLane: InferenceLane = this.inferenceLane,
+    ): SummaryOutcome {
+        if (dropped.isEmpty() && newCutId == null) {
+            return SummaryOutcome(SummaryStatus.OK)
+        }
         val conversation = conversationDao.getById(conversationId)
-            ?: return abortSummary("noConversation", dropped)
+            ?: return abortSummary("noConversation", dropped, foldId)
         val expectedCut = conversation.summaryUpToMessageId
         val history = messageDao.getByConversation(conversationId)
         if (newCutId != null && !promptBuilder.isCutAhead(history, expectedCut, newCutId)) {
-            return abortSummary("cutNotAhead", dropped)
+            return abortSummary("cutNotAhead", dropped, foldId)
         }
         val character = characterRepository.getById(characterId)
         val persona = resolvePersona(conversation.personaId, settings)
         val userName = persona?.name?.takeIf { it.isNotBlank() } ?: settings.userName
         val charName = character?.name ?: "Character"
 
+        val foldState = FoldState(chunkCache.toMutableMap())
         val mergedSummary = if (dropped.isEmpty()) {
             SummaryText.sanitize(conversation.summary)
         } else {
-            // Closing beat feeds a dedicated present micro-pass — never persist raw dialogue.
             val closingBeat = SummaryText.closingBeatFromDropped(
                 dropped = dropped,
                 userName = userName,
                 characterName = charName,
             )
-            val folded = summarizeDropped(
+            val foldResult = summarizeDropped(
                 settings = settings,
                 characterName = charName,
                 userName = userName,
@@ -597,42 +657,74 @@ class ChatRepository(
                 ),
                 dropped = dropped,
                 closingBeat = closingBeat,
-            ) ?: return abortSummary("foldFailed", dropped)
-            // A failed present micro-pass must not discard the background fold: that
-            // left the cut frozen and re-summarized the same range on every message.
-            // Do NOT fall back to the previous present beat — it describes the old cut
-            // and would misreport the current situation. The live turns carry the now.
-            val present = summarizePresentBeat(settings, closingBeat)
-            val withPresent = if (present.isNullOrBlank()) {
+                foldId = foldId,
+                foldState = foldState,
+                chunkMaxChars = chunkMaxChars,
+                inferenceLane = inferenceLane,
+            )
+            when (foldResult.status) {
+                SummaryStatus.OK -> Unit
+                SummaryStatus.PREEMPTED ->
+                    return SummaryOutcome(
+                        SummaryStatus.PREEMPTED,
+                        chunkCache = foldState.chunkCache.toMap(),
+                    )
+                SummaryStatus.FAILED ->
+                    return SummaryOutcome(
+                        SummaryStatus.FAILED,
+                        errorClass = foldResult.errorClass,
+                        chunkCache = foldState.chunkCache.toMap(),
+                    )
+            }
+            val folded = foldResult.text
+                ?: return abortSummary("foldFailed", dropped, foldId, foldResult.errorClass)
+            val present = summarizePresentBeat(
+                settings = settings,
+                closingBeat = closingBeat,
+                foldId = foldId,
+                inferenceLane = inferenceLane,
+            )
+            if (present.status == SummaryStatus.PREEMPTED) {
+                return SummaryOutcome(
+                    SummaryStatus.PREEMPTED,
+                    chunkCache = foldState.chunkCache.toMap(),
+                )
+            }
+            val withPresent = if (present.text.isNullOrBlank()) {
                 SummaryText.sanitize(folded)
             } else {
-                SummaryText.ensurePresentClosing(folded, present)
+                SummaryText.ensurePresentClosing(folded, present.text)
             }
-            finalizeSummaryText(settings, withPresent)
+            finalizeSummaryText(settings, withPresent, foldId, inferenceLane)
         }
 
         logger.d(
             LogCategory.SUMMARY,
             "apply.start",
             fields = linkedMapOf(
+                "foldId" to foldId,
                 "dropped" to dropped.size,
                 "cut" to (newCutId != null),
                 "prevChars" to conversation.summary.length,
                 "newChars" to mergedSummary.length,
+                "overlap" to inferenceLane.isChatActive,
             ),
         )
 
-        // Re-read: discard if edit/delete or a manual memory edit raced us.
         val fresh = conversationDao.getById(conversationId)
-            ?: return abortSummary("noConversationAfter", dropped)
-        if (fresh.summaryUpToMessageId != expectedCut) return abortSummary("cutMoved", dropped)
-        if (fresh.summary != conversation.summary) return abortSummary("summaryChanged", dropped)
+            ?: return abortSummary("noConversationAfter", dropped, foldId)
+        if (fresh.summaryUpToMessageId != expectedCut) {
+            return abortSummary("cutMoved", dropped, foldId)
+        }
+        if (fresh.summary != conversation.summary) {
+            return abortSummary("summaryChanged", dropped, foldId)
+        }
         if (newCutId != null) {
             val stillExists = messageDao.getById(newCutId) != null
-            if (!stillExists) return abortSummary("cutMessageMissing", dropped)
+            if (!stillExists) return abortSummary("cutMessageMissing", dropped, foldId)
             val freshHistory = messageDao.getByConversation(conversationId)
             if (!promptBuilder.isCutAhead(freshHistory, fresh.summaryUpToMessageId, newCutId)) {
-                return abortSummary("cutNotAheadAfter", dropped)
+                return abortSummary("cutNotAheadAfter", dropped, foldId)
             }
         }
 
@@ -645,66 +737,114 @@ class ChatRepository(
         logger.d(
             LogCategory.SUMMARY,
             "apply.ok",
-            fields = linkedMapOf("chars" to mergedSummary.length, "cut" to (newCutId != null)),
+            fields = linkedMapOf(
+                "foldId" to foldId,
+                "chars" to mergedSummary.length,
+                "cut" to (newCutId != null),
+            ),
         )
-        return true
+        return SummaryOutcome(SummaryStatus.OK, chunkCache = foldState.chunkCache.toMap())
     }
 
-    private fun abortSummary(reason: String, dropped: List<MessageEntity>): Boolean {
+    private fun abortSummary(
+        reason: String,
+        dropped: List<MessageEntity>,
+        foldId: String? = null,
+        errorClass: LlmErrorClass? = null,
+    ): SummaryOutcome {
         logger.w(
             LogCategory.SUMMARY,
             "apply.abort",
-            fields = linkedMapOf("reason" to reason, "dropped" to dropped.size),
+            fields = linkedMapOf(
+                "foldId" to foldId,
+                "reason" to reason,
+                "dropped" to dropped.size,
+                "errClass" to errorClass?.name,
+            ),
         )
-        return false
+        return SummaryOutcome(SummaryStatus.FAILED, errorClass = errorClass)
     }
 
-    private suspend fun finalizeSummaryText(settings: AppSettings, text: String): String {
-        val present = SummaryText.extractPresentClosing(text)
-        val body = SummaryText.stripPresentClosing(text)
-        var result = SummaryText.sanitize(body)
-        // Deterministic capping handles the normal case; only pay for an extra LLM
-        // pass when the summary is far over budget. Previously this fired on every
-        // fold once the summary saturated, so fold cost grew with conversation age.
+    private data class FoldState(
+        val chunkCache: MutableMap<Int, String> = mutableMapOf(),
+    )
+
+    private data class TextFoldResult(
+        val status: SummaryStatus,
+        val text: String? = null,
+        val errorClass: LlmErrorClass? = null,
+    )
+
+    private suspend fun finalizeSummaryText(
+        settings: AppSettings,
+        text: String,
+        foldId: String,
+        inferenceLane: InferenceLane,
+    ): String {
+        val parsed = MemoryFormat.parse(text)
+        var structured = MemoryFormat.capByPriority(parsed, SummaryText.MAX_SUMMARY_CHARS)
+        var result = MemoryFormat.render(structured)
         if (result.length > (SummaryText.MAX_SUMMARY_CHARS * 6) / 5) {
-            val condensed = condenseSummary(settings, result)
+            val condensed = condenseSummary(settings, result, foldId, inferenceLane)
             if (condensed != null) {
                 val before = result.length
-                result = SummaryText.sanitize(condensed)
+                structured = MemoryFormat.capByPriority(
+                    MemoryFormat.parse(condensed),
+                    SummaryText.MAX_SUMMARY_CHARS,
+                )
+                result = MemoryFormat.render(structured)
                 logger.d(
                     LogCategory.SUMMARY,
                     "condense",
-                    fields = linkedMapOf("before" to before, "after" to result.length),
+                    fields = linkedMapOf(
+                        "foldId" to foldId,
+                        "before" to before,
+                        "after" to result.length,
+                    ),
                 )
             }
         }
-        return if (present.isNullOrBlank()) {
-            result
-        } else {
-            SummaryText.ensurePresentClosing(result, present)
-        }
+        return result
     }
 
-    /**
-     * Tiny third-person beat for the fold cut. Returns null if the model fails,
-     * truncates, emits labeled dialogue, or does not overlap the source beat.
-     */
     private suspend fun summarizePresentBeat(
         settings: AppSettings,
         closingBeat: String,
-    ): String? {
-        if (closingBeat.isBlank()) return null
-        val first = runPresentBeatCompletion(settings, closingBeat, strict = false) ?: return null
-        if (SummaryText.presentOverlapsBeat(first, closingBeat)) return first
-        val retry = runPresentBeatCompletion(settings, closingBeat, strict = true) ?: return null
-        return retry.takeIf { SummaryText.presentOverlapsBeat(it, closingBeat) }
+        foldId: String,
+        inferenceLane: InferenceLane,
+    ): TextFoldResult {
+        if (closingBeat.isBlank()) return TextFoldResult(SummaryStatus.OK, text = null)
+        val first = runPresentBeatCompletion(
+            settings, closingBeat, strict = false, foldId, inferenceLane,
+        )
+        when (first.status) {
+            SummaryStatus.PREEMPTED, SummaryStatus.FAILED -> return first
+            SummaryStatus.OK -> Unit
+        }
+        val firstText = first.text ?: return TextFoldResult(SummaryStatus.OK, text = null)
+        if (SummaryText.presentOverlapsBeat(firstText, closingBeat)) {
+            return TextFoldResult(SummaryStatus.OK, text = firstText)
+        }
+        val retry = runPresentBeatCompletion(
+            settings, closingBeat, strict = true, foldId, inferenceLane,
+        )
+        when (retry.status) {
+            SummaryStatus.PREEMPTED, SummaryStatus.FAILED -> return retry
+            SummaryStatus.OK -> Unit
+        }
+        val retryText = retry.text?.takeIf {
+            SummaryText.presentOverlapsBeat(it, closingBeat)
+        }
+        return TextFoldResult(SummaryStatus.OK, text = retryText)
     }
 
     private suspend fun runPresentBeatCompletion(
         settings: AppSettings,
         closingBeat: String,
         strict: Boolean,
-    ): String? {
+        foldId: String,
+        inferenceLane: InferenceLane,
+    ): TextFoldResult {
         val prompt = buildString {
             appendLine("Write ONLY 2–4 sentences of third-person past-tense story memory.")
             appendLine("State concrete facts: who is where, what just happened, what is still open.")
@@ -718,15 +858,29 @@ class ChatRepository(
             appendLine("Latest beats to paraphrase:")
             appendLine(closingBeat.trim())
             appendLine()
-            appendLine("${SummaryText.PRESENT_MARKER}")
+            appendLine(SummaryText.PRESENT_MARKER)
         }
-        val result = runSummaryCompletion(settings, prompt, maxTokens = 200) ?: return null
-        if (result.finishReason.equals("length", ignoreCase = true)) return null
-        var text = result.text.trim()
+        val result = runSummaryCompletion(
+            settings, prompt, maxTokens = 200, foldId, inferenceLane,
+        )
+        when (result.status) {
+            SummaryStatus.PREEMPTED ->
+                return TextFoldResult(SummaryStatus.PREEMPTED, errorClass = result.errorClass)
+            SummaryStatus.FAILED ->
+                return TextFoldResult(SummaryStatus.FAILED, errorClass = result.errorClass)
+            SummaryStatus.OK -> Unit
+        }
+        val completion = result.completion ?: return TextFoldResult(SummaryStatus.OK, text = null)
+        if (completion.finishReason.equals("length", ignoreCase = true)) {
+            return TextFoldResult(SummaryStatus.OK, text = null)
+        }
+        var text = completion.text.trim()
         text = text.removePrefix(SummaryText.PRESENT_MARKER).trim()
         text = text.removePrefix(SummaryText.LEGACY_PRESENT_MARKER).trim()
-        if (text.isBlank() || SummaryText.looksLikeDialogue(text)) return null
-        return text
+        if (text.isBlank() || SummaryText.looksLikeDialogue(text)) {
+            return TextFoldResult(SummaryStatus.OK, text = null)
+        }
+        return TextFoldResult(SummaryStatus.OK, text = text)
     }
 
     private suspend fun summarizeDropped(
@@ -736,84 +890,170 @@ class ChatRepository(
         previousSummary: String,
         dropped: List<MessageEntity>,
         closingBeat: String = "",
-    ): String? {
-        // Split the dropped range so every message is actually seen by the model.
-        // A single tail-only transcript silently lost the start of long folds while
-        // still advancing the cut past it — the "bot forgot the current situation" bug.
+        foldId: String,
+        foldState: FoldState,
+        chunkMaxChars: Int,
+        inferenceLane: InferenceLane,
+    ): TextFoldResult {
         val chunks = SummaryChunker.chunk(
             dropped = dropped,
             userName = userName,
             characterName = characterName,
+            maxChars = chunkMaxChars,
         )
         logger.d(
             LogCategory.SUMMARY,
             "chunks",
-            fields = linkedMapOf("n" to chunks.size, "dropped" to dropped.size),
+            fields = linkedMapOf(
+                "foldId" to foldId,
+                "n" to chunks.size,
+                "dropped" to dropped.size,
+                "chunkMax" to chunkMaxChars,
+                "cached" to foldState.chunkCache.size,
+            ),
         )
         if (chunks.isEmpty()) {
-            return previousSummary.trim().takeIf { it.isNotBlank() }
+            return TextFoldResult(
+                SummaryStatus.OK,
+                text = previousSummary.trim().takeIf { it.isNotBlank() },
+            )
         }
         var running = previousSummary
+        val previousMemory = MemoryFormat.parse(previousSummary)
         for ((index, chunk) in chunks.withIndex()) {
+            val cached = foldState.chunkCache[index]
+            if (cached != null) {
+                running = cached
+                continue
+            }
             val transcript = SummaryText.compactPendingTranscript(
                 dropped = chunk,
                 userName = userName,
                 characterName = characterName,
-                maxChars = SummaryChunker.DEFAULT_MAX_CHARS,
+                maxChars = chunkMaxChars,
             )
             if (transcript.isBlank()) continue
             val isLast = index == chunks.lastIndex
-            running = summarizeTranscript(
+            val step = summarizeTranscript(
                 settings = settings,
                 previousSummary = running,
+                previousMemory = previousMemory,
                 transcript = transcript,
-                // The beat only closes the newest chunk (closest to the live thread).
                 closingBeat = if (isLast) closingBeat else "",
                 wordLimit = 220,
-            ) ?: return null
+                foldId = foldId,
+                inferenceLane = inferenceLane,
+            )
+            when (step.status) {
+                SummaryStatus.OK -> {
+                    val text = step.text ?: return TextFoldResult(
+                        SummaryStatus.FAILED,
+                        errorClass = step.errorClass,
+                    )
+                    running = text
+                    foldState.chunkCache[index] = text
+                }
+                SummaryStatus.PREEMPTED ->
+                    return TextFoldResult(SummaryStatus.PREEMPTED, errorClass = step.errorClass)
+                SummaryStatus.FAILED ->
+                    return TextFoldResult(SummaryStatus.FAILED, errorClass = step.errorClass)
+            }
         }
-        return running
+        return TextFoldResult(SummaryStatus.OK, text = running)
     }
 
     private suspend fun summarizeTranscript(
         settings: AppSettings,
         previousSummary: String,
+        previousMemory: MemoryFormat.StructuredMemory,
         transcript: String,
         closingBeat: String = "",
         wordLimit: Int = 220,
-    ): String? {
-        val prompt = buildSummaryPrompt(previousSummary, transcript, wordLimit, closingBeat)
-        val completion = runSummaryCompletion(settings, prompt, maxTokens = 700) ?: return null
-        if (!completion.finishReason.equals("length", ignoreCase = true)) {
-            return completion.text
+        foldId: String,
+        inferenceLane: InferenceLane,
+    ): TextFoldResult {
+        val prompt = buildSummaryPrompt(
+            previousSummary, previousMemory, transcript, wordLimit, closingBeat,
+        )
+        val completion = runSummaryCompletion(
+            settings, prompt, maxTokens = 450, foldId, inferenceLane,
+        )
+        when (completion.status) {
+            SummaryStatus.PREEMPTED ->
+                return TextFoldResult(SummaryStatus.PREEMPTED, errorClass = completion.errorClass)
+            SummaryStatus.FAILED ->
+                return TextFoldResult(SummaryStatus.FAILED, errorClass = completion.errorClass)
+            SummaryStatus.OK -> Unit
+        }
+        val first = completion.completion
+        if (first != null && !first.finishReason.equals("length", ignoreCase = true)) {
+            return TextFoldResult(
+                SummaryStatus.OK,
+                text = mergeStructuredSummary(previousMemory, first.text),
+            )
         }
         val condensedPrompt = buildSummaryPrompt(
             previousSummary,
+            previousMemory,
             transcript,
             wordLimit = 140,
             closingBeat = closingBeat,
         )
-        val retry = runSummaryCompletion(settings, condensedPrompt, maxTokens = 450) ?: return null
-        if (retry.finishReason.equals("length", ignoreCase = true)) return null
-        return retry.text
+        val retry = runSummaryCompletion(
+            settings, condensedPrompt, maxTokens = 350, foldId, inferenceLane,
+        )
+        when (retry.status) {
+            SummaryStatus.PREEMPTED ->
+                return TextFoldResult(SummaryStatus.PREEMPTED, errorClass = retry.errorClass)
+            SummaryStatus.FAILED ->
+                return TextFoldResult(SummaryStatus.FAILED, errorClass = retry.errorClass)
+            SummaryStatus.OK -> Unit
+        }
+        val second = retry.completion
+            ?: return TextFoldResult(SummaryStatus.FAILED, errorClass = retry.errorClass)
+        if (second.finishReason.equals("length", ignoreCase = true)) {
+            return TextFoldResult(SummaryStatus.FAILED, errorClass = LlmErrorClass.CONTEXT_EXCEEDED)
+        }
+        return TextFoldResult(
+            SummaryStatus.OK,
+            text = mergeStructuredSummary(previousMemory, second.text),
+        )
+    }
+
+    private fun mergeStructuredSummary(
+        previous: MemoryFormat.StructuredMemory,
+        modelOutput: String,
+    ): String {
+        val updates = MemoryFormat.parseSectionUpdates(modelOutput)
+        val present = SummaryText.extractPresentClosing(modelOutput)
+        val merged = MemoryFormat.merge(previous, updates, presentClosing = present)
+        return MemoryFormat.render(MemoryFormat.capByPriority(merged, SummaryText.MAX_SUMMARY_CHARS))
     }
 
     private fun buildSummaryPrompt(
         previousSummary: String,
+        previousMemory: MemoryFormat.StructuredMemory,
         transcript: String,
         wordLimit: Int,
         closingBeat: String = "",
     ): String = buildString {
         appendLine("You are a concise story memory writer for a roleplay chat.")
-        appendLine("Write ONE BACKGROUND-ONLY summary in third person, past tense. No quoted dialogue.")
+        appendLine("Write BACKGROUND-ONLY memory in third person, past tense. No quoted dialogue.")
+        appendLine(MemoryFormat.promptSectionInstructions())
         appendLine("Keep names, relationships, locations, promises, and facts still relevant.")
-        appendLine("Fold NEW events into the background timeline — do NOT close on the live scene.")
-        appendLine("A separate step writes the beat at the memory cut; leave that out here.")
-        appendLine("Aim for at most $wordLimit words. Finish every sentence.")
+        appendLine("Update existing sections instead of appending a chronological dump.")
+        appendLine("Do NOT write the live-scene cut beat; another step handles that.")
+        appendLine("Aim for at most $wordLimit words total across sections. Finish every sentence.")
         appendLine()
         if (previousSummary.isNotBlank()) {
-            appendLine("Previous summary (background only — shorten or drop stale parts):")
-            appendLine(previousSummary.trim())
+            appendLine("Previous memory (update in place; drop only truly stale facts):")
+            appendLine(
+                if (previousMemory.sections.isNotEmpty() || previousMemory.legacyBody.isNotBlank()) {
+                    MemoryFormat.render(previousMemory.copy(presentClosing = null))
+                } else {
+                    previousSummary.trim()
+                },
+            )
             appendLine()
         }
         appendLine("NEW events to fold into background (newest last):")
@@ -824,14 +1064,20 @@ class ChatRepository(
             appendLine(closingBeat.trim())
             appendLine()
         }
-        appendLine("Updated background summary:")
+        appendLine("Updated background memory (use ## section headers):")
     }
 
-    private suspend fun condenseSummary(settings: AppSettings, summary: String): String? {
+    private suspend fun condenseSummary(
+        settings: AppSettings,
+        summary: String,
+        foldId: String,
+        inferenceLane: InferenceLane,
+    ): String? {
         val prompt = buildString {
-            appendLine("Condense this roleplay BACKGROUND summary.")
+            appendLine("Condense this roleplay BACKGROUND memory.")
+            appendLine(MemoryFormat.promptSectionInstructions())
             appendLine("Keep names, relationships, locations, promises, and plot facts.")
-            appendLine("If you must shorten, drop the OLDEST background first.")
+            appendLine("If you must shorten, drop the lowest-priority / oldest events first.")
             appendLine("Do not invent a new live-scene ending — background only.")
             appendLine("Write in third person, past tense. Finish every sentence. No dialogue.")
             appendLine("Aim for at most 150 words.")
@@ -840,80 +1086,168 @@ class ChatRepository(
             appendLine()
             appendLine("Condensed background:")
         }
-        val result = runSummaryCompletion(settings, prompt, maxTokens = 500) ?: return null
-        if (result.finishReason.equals("length", ignoreCase = true)) return null
-        return result.text
+        val result = runSummaryCompletion(
+            settings, prompt, maxTokens = 400, foldId, inferenceLane,
+        )
+        if (result.status != SummaryStatus.OK) return null
+        val completion = result.completion ?: return null
+        if (completion.finishReason.equals("length", ignoreCase = true)) return null
+        return completion.text
     }
+
+    private data class CompletionFoldResult(
+        val status: SummaryStatus,
+        val completion: com.example.caramelai.data.remote.CompletionResult? = null,
+        val errorClass: LlmErrorClass? = null,
+        val text: String? = null,
+    )
 
     private suspend fun runSummaryCompletion(
         settings: AppSettings,
         prompt: String,
         maxTokens: Int,
-    ): com.example.caramelai.data.remote.CompletionResult? {
+        foldId: String,
+        inferenceLane: InferenceLane,
+    ): CompletionFoldResult {
         val messages = listOf(
             ChatMessageDto(role = MessageRole.USER, content = prompt),
         )
-        val params = GenerationParams(
-            temperature = 0.3f,
-            topP = 1.0f,
-            topK = 0,
-            minP = 0.05f,
-            repeatPenalty = 1.0f,
-            maxTokens = maxTokens,
-            dryMultiplier = 0f,
-            xtcProbability = 0f,
-            // Dedicated slot: measured that requesting the chat slot here serialized
-            // the next chat request behind the fold (42s → 83s). Slot 1 can run in
-            // parallel, so a fold never delays the user's next message.
-            idSlot = LlmClient.SUMMARY_SLOT,
-        )
+        val params = summaryGenerationParams(maxTokens)
+        val reqId = LlmRequestIds.next("c")
         val startedAt = System.nanoTime()
-        return llmClient.completeDetailed(
-            baseUrl = settings.baseUrl,
-            apiKey = settings.apiKey,
-            model = com.example.caramelai.data.remote.LlmModels.normalizeId(settings.modelId),
-            messages = messages,
-            params = params,
-        ).fold(
-            onSuccess = { completion ->
-                if (completion.text.isBlank()) {
-                    logger.w(
-                        LogCategory.SUMMARY,
-                        "fold.empty",
-                        fields = linkedMapOf(
-                            "maxTokens" to maxTokens,
-                            "ms" to LogFormat.elapsedMs(startedAt),
-                        ),
-                    )
-                    null
-                } else {
+        return try {
+            inferenceLane.runSummaryWhenIdle(foldId) { preempted, _ ->
+                if (preempted.get() || inferenceLane.isChatActive) {
+                    error(InferenceLane.PREEMPTED_MESSAGE)
+                }
+                completeWithRetry(
+                    settings, messages, params, reqId, foldId, maxTokens, prompt, startedAt,
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Throwable) {
+            if (t.message == InferenceLane.PREEMPTED_MESSAGE) {
+                logger.i(
+                    LogCategory.SUMMARY,
+                    "fold.preempted",
+                    fields = linkedMapOf("foldId" to foldId, "reqId" to reqId),
+                )
+                CompletionFoldResult(SummaryStatus.PREEMPTED)
+            } else {
+                val errClass = (t as? LlmException)?.errorClass
+                    ?: LlmErrorClass.from(null, null, t)
+                logger.e(
+                    LogCategory.SUMMARY,
+                    "fold.fail",
+                    t,
+                    fields = linkedMapOf(
+                        "foldId" to foldId,
+                        "reqId" to reqId,
+                        "maxTokens" to maxTokens,
+                        "promptChars" to prompt.length,
+                        "errClass" to errClass.name,
+                        "overlap" to inferenceLane.isChatActive,
+                        "ms" to LogFormat.elapsedMs(startedAt),
+                    ),
+                )
+                CompletionFoldResult(SummaryStatus.FAILED, errorClass = errClass)
+            }
+        }
+    }
+
+    private suspend fun completeWithRetry(
+        settings: AppSettings,
+        messages: List<ChatMessageDto>,
+        params: GenerationParams,
+        reqId: String,
+        foldId: String,
+        maxTokens: Int,
+        prompt: String,
+        startedAt: Long,
+    ): CompletionFoldResult {
+        var attempt = 0
+        while (true) {
+            val result = llmClient.completeDetailed(
+                baseUrl = settings.baseUrl,
+                apiKey = settings.apiKey,
+                model = com.example.caramelai.data.remote.LlmModels.normalizeId(settings.modelId),
+                messages = messages,
+                params = params,
+                reqId = if (attempt == 0) reqId else LlmRequestIds.next("c"),
+            )
+            result.fold(
+                onSuccess = { completion ->
+                    if (completion.text.isBlank()) {
+                        logger.w(
+                            LogCategory.SUMMARY,
+                            "fold.empty",
+                            fields = linkedMapOf(
+                                "foldId" to foldId,
+                                "reqId" to completion.reqId,
+                                "maxTokens" to maxTokens,
+                                "ms" to LogFormat.elapsedMs(startedAt),
+                            ),
+                        )
+                        return CompletionFoldResult(
+                            SummaryStatus.FAILED,
+                            errorClass = LlmErrorClass.EMPTY,
+                        )
+                    }
                     logger.d(
                         LogCategory.SUMMARY,
                         "fold.ok",
                         fields = linkedMapOf(
+                            "foldId" to foldId,
+                            "reqId" to completion.reqId,
                             "chars" to completion.text.length,
                             "finish" to completion.finishReason,
                             "ms" to LogFormat.elapsedMs(startedAt),
+                        ) + (completion.usage?.toLogFields() ?: emptyMap()),
+                    )
+                    return CompletionFoldResult(SummaryStatus.OK, completion = completion)
+                },
+                onFailure = { error ->
+                    val errClass = (error as? LlmException)?.errorClass
+                        ?: LlmErrorClass.from(null, error.message, error)
+                    if (errClass == LlmErrorClass.HTTP_503 && attempt < 1) {
+                        attempt++
+                        logger.w(
+                            LogCategory.SUMMARY,
+                            "fold.retry503",
+                            fields = linkedMapOf("foldId" to foldId, "attempt" to attempt),
+                        )
+                        delay(2_000L * attempt)
+                        return@fold
+                    }
+                    logger.e(
+                        LogCategory.SUMMARY,
+                        "fold.fail",
+                        error,
+                        fields = linkedMapOf(
+                            "foldId" to foldId,
+                            "reqId" to reqId,
+                            "maxTokens" to maxTokens,
+                            "promptChars" to prompt.length,
+                            "errClass" to errClass.name,
+                            "ms" to LogFormat.elapsedMs(startedAt),
                         ),
                     )
-                    completion
-                }
-            },
-            onFailure = { error ->
-                logger.e(
-                    LogCategory.SUMMARY,
-                    "fold.fail",
-                    error,
-                    fields = linkedMapOf(
-                        "maxTokens" to maxTokens,
-                        "promptChars" to prompt.length,
-                        "ms" to LogFormat.elapsedMs(startedAt),
-                    ),
-                )
-                null
-            },
-        )
+                    return CompletionFoldResult(SummaryStatus.FAILED, errorClass = errClass)
+                },
+            )
+        }
     }
+
+    /** Observe real prompt tokens from a finished chat stream for calibration. */
+    fun observePromptUsage(modelId: String, estTokens: Int, actualPromptTokens: Int?) {
+        if (actualPromptTokens == null) return
+        contextBudget.observeActual(modelId, estTokens, actualPromptTokens)
+    }
+
+    fun inferenceLane(): InferenceLane = inferenceLane
+
+    fun contextBudget(): ContextBudgetManager = contextBudget
 
     private suspend fun invalidateSummaryIfNeeded(
         conversationId: String,
@@ -961,5 +1295,20 @@ class ChatRepository(
     companion object {
         const val MAX_SUMMARY_CHARS = SummaryText.MAX_SUMMARY_CHARS
         const val PENDING_TRANSCRIPT_CHARS = SummaryText.PENDING_TRANSCRIPT_CHARS
+        /** Fixed low temperature for factual memory folds; never uses the chat preset. */
+        const val SUMMARY_TEMPERATURE = 0.25f
+
+        /** Neutral sampler for background summary folds (slot 1). */
+        fun summaryGenerationParams(maxTokens: Int): GenerationParams = GenerationParams(
+            temperature = SUMMARY_TEMPERATURE,
+            topP = 1.0f,
+            topK = 0,
+            minP = 0.05f,
+            repeatPenalty = 1.0f,
+            maxTokens = maxTokens,
+            dryMultiplier = 0f,
+            xtcProbability = 0f,
+            idSlot = LlmClient.SUMMARY_SLOT,
+        )
     }
 }

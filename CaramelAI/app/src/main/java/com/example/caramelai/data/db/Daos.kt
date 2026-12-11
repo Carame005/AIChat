@@ -162,6 +162,15 @@ interface ConversationDao {
     )
     suspend fun updatePersona(id: String, personaId: String?, updatedAt: Long)
 
+    @Query(
+        """
+        UPDATE conversations
+        SET useDarkPreset = :enabled, updatedAt = :updatedAt
+        WHERE id = :id
+        """,
+    )
+    suspend fun updateDarkPreset(id: String, enabled: Boolean, updatedAt: Long)
+
     @Query("UPDATE conversations SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touch(id: String, updatedAt: Long)
 

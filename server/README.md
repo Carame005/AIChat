@@ -15,7 +15,19 @@ Android talks to **llama-server** (OpenAI-compatible HTTP) on your PC in **route
 
 ## Minimum specs (Q4 / Q5 / Reforged Q5)
 
-Default in this repo: server **-c 12288**, **-np 2** with **--kv-unified** (chat + summary). App prompt budget stays **8192**. Raise `-c` to **14336** in `start-server.bat` if you have spare VRAM and long-chat summaries still fail.
+Default in this repo: server **-c 12288**, **-np 2** with **--kv-unified** (chat + summary). App prompt budget stays **8192** with a **512-token safety margin** (effective ~7680 before `maxTokens`). Raise `-c` to **14336** in `start-server.bat` if you have spare VRAM and long-chat summaries still fail.
+
+### Alternate server configs (benchmark before switching)
+
+Do **not** change production defaults until `bench-replay.ps1` + `bench-monitor.ps1` compare TTFT / pp / VRAM / fold failures on your GPU.
+
+| Label | Flags | Intent |
+|-------|--------|--------|
+| **A (default)** | `-c 12288 -np 2 --kv-unified` | Chat slot 0 + summary slot 1, shared KV pool |
+| **B** | `-c 10240 -np 1` (no unified) | Serialize on one slot; app must omit `id_slot=1` or map summary to 0 |
+| **C** | `-c 16384 -np 2` (no unified) | ~8192 tokens per slot, isolated KV; more VRAM |
+
+Helpers: `bench-monitor.ps1` (CSV health/slots/VRAM), `bench-replay.ps1` (synthetic chat+summary).
 
 | | **Q4_K_M** (~7.5 GB) | **Q5_K_M** (~8.7 GB) | **Reforged Q5_K_M** (~8.7 GB) |
 |---|---|---|---|
@@ -53,7 +65,7 @@ Listen: `0.0.0.0:8081`
 Parallel: `-np 2 --kv-unified` (~0.6–1 GB extra VRAM vs `-np 1 -c 8192` on Q4)  
 KV cache: quantized **q8_0** for K and V (`--cache-type-k q8_0 --cache-type-v q8_0 -fa on`), ~0.5–0.8 GB less VRAM. Set `KV_QUANT=` (empty) in `start-server.bat` to disable.
 
-Logs: `logs\preflight.log`, `logs\llama-server.log`
+Logs: `logs\preflight.log`, `logs\llama-server.log` (`LOG_VERBOSITY=2` includes prompt eval timings when the binary writes them to `--log-file`).
 
 ## App settings
 
