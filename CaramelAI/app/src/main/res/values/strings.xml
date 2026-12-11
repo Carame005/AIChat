@@ -98,7 +98,7 @@
     <string name="chat_history">Chat history</string>
     <string name="chat_new_chat">Start new chat</string>
     <string name="chat_specs_copied">Character card copied to clipboard</string>
-    <string name="chat_truncated_hint">Reply hit the token limit and may be short. You can tap Continue to keep the bot talking.</string>
+    <string name="chat_truncated_hint">Reply reached the length limit and was trimmed to the last full sentence. Tap Continue to keep going.</string>
     <string name="chat_continue_repeated">Continue kept repeating the previous reply. Try again or send a message.</string>
     <string name="chat_branch_failed">Could not create branch</string>
     <string name="chat_character_missing">Character not found</string>
@@ -173,6 +173,11 @@
     <string name="settings_xtc_probability_desc">Chance to drop the most obvious next token so openings vary. Higher = more surprise.</string>
     <string name="settings_xtc_threshold">XTC threshold</string>
     <string name="settings_xtc_threshold_desc">How confident a token must be before XTC can drop it. Lower = more aggressive.</string>
+    <string name="settings_reply_length">Reply length</string>
+    <string name="settings_reply_length_desc">Sets how long each bot reply aims to be, and updates Max tokens. You can still tweak Max tokens manually.</string>
+    <string name="settings_reply_length_short">Short</string>
+    <string name="settings_reply_length_medium">Medium</string>
+    <string name="settings_reply_length_long">Long</string>
     <string name="settings_max_tokens">Max tokens (per reply)</string>
     <string name="settings_max_tokens_desc">Cap on tokens the bot can generate in ONE message. Not full chat size. Raise for longer replies (up to 4096). In server logs this is n_gen / eval tokens, not n_tokens.</string>
     <string name="settings_context_size">Context size (chat memory)</string>

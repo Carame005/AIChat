@@ -737,7 +737,23 @@ class ChatViewModel(
                     ),
                 )
                 logger.memory(LogCategory.MEMORY, "gen.afterStream")
-                val finalText = buffer.toString().trim()
+                var finalText = buffer.toString().trim()
+                if (finishReason.equals("length", ignoreCase = true) && finalText.isNotBlank()) {
+                    val trimmed = PromptBuilder().trimToLastCompleteSentence(finalText)
+                    if (trimmed != finalText) {
+                        logger.w(
+                            LogCategory.CHAT,
+                            "gen.lengthTrim",
+                            fields = linkedMapOf(
+                                "before" to finalText.length,
+                                "after" to trimmed.length,
+                                "trimmedChars" to (finalText.length - trimmed.length),
+                            ),
+                        )
+                        finalText = trimmed
+                        _uiState.update { it.copy(streamingText = finalText) }
+                    }
+                }
                 if (finalText.isNotBlank()) {
                     val continueEcho = continueMode &&
                         RepetitionDetector.isReanswer(

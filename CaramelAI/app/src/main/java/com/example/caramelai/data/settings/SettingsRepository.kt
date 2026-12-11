@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.caramelai.data.remote.LlmModels
+import com.example.caramelai.domain.ReplyLength
 import com.example.caramelai.ui.theme.AppTheme
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -43,7 +44,13 @@ data class AppSettings(
     val xtcProbability: Float = 0.5f,
     val xtcThreshold: Float = 0.1f,
     val repeatLastN: Int = 64,
-    val maxTokens: Int = 512,
+    /**
+     * Global reply-length preset. Selecting Short/Medium/Long also sets [maxTokens]
+     * to the preset value; the slider can override tokens without changing the
+     * paragraph-target wording driven by this field.
+     */
+    val replyLength: ReplyLength = ReplyLength.Medium,
+    val maxTokens: Int = 260,
     /**
      * Prompt budget. The server runs `-c 12288 --kv-unified` and every slot reports
      * n_ctx 12288 (verified via /slots), so 8192 fits a single request comfortably.
@@ -115,6 +122,7 @@ class SettingsRepository(context: Context) {
             prefs[Keys.XTC_PROBABILITY] = next.xtcProbability
             prefs[Keys.XTC_THRESHOLD] = next.xtcThreshold
             prefs[Keys.REPEAT_LAST_N] = next.repeatLastN
+            prefs[Keys.REPLY_LENGTH] = next.replyLength.name
             prefs[Keys.MAX_TOKENS] = next.maxTokens
             prefs[Keys.CONTEXT_SIZE] = next.contextSize
             if (next.serverContextSize == null) {
@@ -157,7 +165,18 @@ class SettingsRepository(context: Context) {
             xtcProbability = this[Keys.XTC_PROBABILITY] ?: defaults.xtcProbability,
             xtcThreshold = this[Keys.XTC_THRESHOLD] ?: defaults.xtcThreshold,
             repeatLastN = this[Keys.REPEAT_LAST_N] ?: defaults.repeatLastN,
-            maxTokens = this[Keys.MAX_TOKENS] ?: defaults.maxTokens,
+            // Missing REPLY_LENGTH = pre-feature install: adopt Medium + 260 so the
+            // old persisted 512 does not keep long replies forever.
+            replyLength = if (contains(Keys.REPLY_LENGTH)) {
+                ReplyLength.fromName(this[Keys.REPLY_LENGTH])
+            } else {
+                defaults.replyLength
+            },
+            maxTokens = if (contains(Keys.REPLY_LENGTH)) {
+                this[Keys.MAX_TOKENS] ?: defaults.maxTokens
+            } else {
+                defaults.maxTokens
+            },
             contextSize = this[Keys.CONTEXT_SIZE] ?: defaults.contextSize,
             serverContextSize = this[Keys.SERVER_CONTEXT_SIZE],
             contextSafetyMargin = this[Keys.CONTEXT_SAFETY_MARGIN] ?: defaults.contextSafetyMargin,
@@ -193,6 +212,7 @@ class SettingsRepository(context: Context) {
         val XTC_PROBABILITY = floatPreferencesKey("xtc_probability")
         val XTC_THRESHOLD = floatPreferencesKey("xtc_threshold")
         val REPEAT_LAST_N = intPreferencesKey("repeat_last_n")
+        val REPLY_LENGTH = stringPreferencesKey("reply_length")
         val MAX_TOKENS = intPreferencesKey("max_tokens")
         val CONTEXT_SIZE = intPreferencesKey("context_size")
         val SERVER_CONTEXT_SIZE = intPreferencesKey("server_context_size")

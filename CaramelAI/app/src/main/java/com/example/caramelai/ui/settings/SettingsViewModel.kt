@@ -13,6 +13,7 @@ import com.example.caramelai.data.settings.AppSettings
 import com.example.caramelai.data.settings.SettingsRepository
 import com.example.caramelai.domain.ConnectionChecker
 import com.example.caramelai.domain.ConnectionResult
+import com.example.caramelai.domain.ReplyLength
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -122,6 +123,15 @@ class SettingsViewModel(
         }
     }
 
+    /** Sets the reply-length preset and syncs [AppSettings.maxTokens] to its default. */
+    fun setReplyLength(length: ReplyLength) {
+        viewModelScope.launch {
+            settingsRepository.update {
+                it.copy(replyLength = length, maxTokens = length.maxTokens)
+            }
+        }
+    }
+
     fun refreshAvailableModels() {
         viewModelScope.launch { refreshAvailableModelsInternal() }
     }
@@ -219,6 +229,7 @@ class SettingsViewModel(
                     xtcProbability = defaults.xtcProbability,
                     xtcThreshold = defaults.xtcThreshold,
                     repeatLastN = defaults.repeatLastN,
+                    replyLength = defaults.replyLength,
                     maxTokens = defaults.maxTokens,
                     contextSize = defaults.contextSize,
                 )

@@ -40,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.caramelai.R
 import com.example.caramelai.data.remote.LlmModels
 import com.example.caramelai.data.settings.AppLanguage
+import com.example.caramelai.domain.ReplyLength
 import com.example.caramelai.ui.components.CaramelButton
 import com.example.caramelai.ui.components.CaramelButtonStyle
 import com.example.caramelai.ui.components.CaramelCard
@@ -310,6 +311,48 @@ fun SettingsScreen(
                     range = 0f..1f,
                     onChange = { v -> viewModel.update { it.copy(xtcThreshold = v) } },
                 )
+                Text(stringResource(R.string.settings_reply_length), style = MaterialTheme.typography.titleMedium)
+                CaramelCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            stringResource(R.string.settings_reply_length_desc),
+                            color = colors.muted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ReplyLength.entries.forEach { length ->
+                                val selected = settings.replyLength == length
+                                val label = when (length) {
+                                    ReplyLength.Short ->
+                                        stringResource(R.string.settings_reply_length_short)
+                                    ReplyLength.Medium ->
+                                        stringResource(R.string.settings_reply_length_medium)
+                                    ReplyLength.Long ->
+                                        stringResource(R.string.settings_reply_length_long)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .then(
+                                            if (selected) {
+                                                Modifier.background(colors.accentBrush)
+                                            } else {
+                                                Modifier.background(colors.field)
+                                            },
+                                        )
+                                        .clickable { viewModel.setReplyLength(length) }
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        label,
+                                        color = if (selected) Color.White else colors.muted,
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 DescribedIntSlider(
                     label = stringResource(R.string.settings_max_tokens),
                     description = stringResource(R.string.settings_max_tokens_desc),

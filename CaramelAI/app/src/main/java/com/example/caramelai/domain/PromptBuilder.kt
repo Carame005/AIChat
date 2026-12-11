@@ -34,6 +34,7 @@ class PromptBuilder {
         strengthenStyleNote: Boolean = false,
         systemPrefix: String = "",
         postHistoryNote: String = "",
+        replyLength: ReplyLength = ReplyLength.Medium,
     ): List<ChatMessageDto> = buildDetailed(
         character = character,
         history = history,
@@ -51,6 +52,7 @@ class PromptBuilder {
         strengthenStyleNote = strengthenStyleNote,
         systemPrefix = systemPrefix,
         postHistoryNote = postHistoryNote,
+        replyLength = replyLength,
     ).messages
 
     fun buildDetailed(
@@ -72,6 +74,7 @@ class PromptBuilder {
         continueRejectedOpening: String? = null,
         systemPrefix: String = "",
         postHistoryNote: String = "",
+        replyLength: ReplyLength = ReplyLength.Medium,
     ): PromptBuildResult {
         val userName = persona?.name?.takeIf { it.isNotBlank() } ?: fallbackUserName
         val includeExamples = history.size < EXAMPLE_DIALOGUE_MESSAGE_LIMIT
@@ -81,6 +84,7 @@ class PromptBuilder {
             userName = userName,
             globalBehavior = globalBehavior,
             includeExampleDialogue = includeExamples,
+            replyLength = replyLength,
         )
         val prefix = systemPrefix.trim()
         val system = if (prefix.isNotEmpty()) {
@@ -155,16 +159,28 @@ class PromptBuilder {
 
         val standingBlock = joinStandingNotes(character.name, standingNotes)
         val memoryBlock = buildMemoryBlock(summary, pinnedMemory)
+        val pacingAnchor = buildPacingAnchor(
+            characterName = character.name,
+            userName = userName,
+            replyLength = replyLength,
+            continuing = continuing,
+        )
         val presetNoteRaw = postHistoryNote.trim()
         val presetNote = if (presetNoteRaw.isNotEmpty()) {
             applyPlaceholders(presetNoteRaw, character.name, userName)
         } else {
             ""
         }
+        // Single depth-1 user block: always-on pacing + optional Intense note.
+        val depth1Block = if (presetNote.isNotEmpty()) {
+            "$pacingAnchor\n\n$presetNote"
+        } else {
+            pacingAnchor
+        }
         val notesCost = estimateTokens(standingBlock) + 8 +
             actionNotes.sumOf { estimateTokens(it) + 8 } +
             (memoryBlock?.let { estimateTokens(it) + 8 } ?: 0) +
-            if (presetNote.isNotEmpty()) estimateTokens(presetNote) + 8 else 0
+            estimateTokens(depth1Block) + 8
         val historyBudget = (remainingAfterSystem - notesCost)
             .coerceAtLeast(MIN_HISTORY_BUDGET)
 
@@ -187,11 +203,7 @@ class PromptBuilder {
         }.toMutableList()
 
         val standingDto = ChatMessageDto(role = MessageRole.USER, content = standingBlock)
-        val presetDto = if (presetNote.isNotEmpty()) {
-            ChatMessageDto(role = MessageRole.USER, content = presetNote)
-        } else {
-            null
-        }
+        val depth1Dto = ChatMessageDto(role = MessageRole.USER, content = depth1Block)
         val lastUserIndex = chatMessages.indexOfLast { it.role == MessageRole.USER }
         // Only bury notes under the latest user turn when that turn is last in history.
         // If history ends on assistant, notes must trail so the prompt still ends on user.
@@ -214,14 +226,12 @@ class PromptBuilder {
             chatMessages.add(insertAt, standingDto)
             insertAt++
             // Depth-1: immediately before the final user message.
-            if (presetDto != null) {
-                chatMessages.add(insertAt, presetDto)
-            }
+            chatMessages.add(insertAt, depth1Dto)
         } else {
             if (memoryDto != null) chatMessages += memoryDto
             chatMessages += standingDto
             // Continue / assistant-ended: after standing notes, before action cues.
-            if (presetDto != null) chatMessages += presetDto
+            chatMessages += depth1Dto
         }
         for (note in actionNotes) {
             chatMessages += ChatMessageDto(role = MessageRole.USER, content = note)
@@ -1084,7 +1094,9 @@ class PromptBuilder {
         userName: String,
         globalBehavior: String = "",
         includeExampleDialogue: Boolean = true,
+        replyLength: ReplyLength = ReplyLength.Medium,
     ): String {
+        val paragraphTarget = replyLength.paragraphTarget
         val raw = buildString {
             if (character.systemPrompt.isNotBlank()) {
                 appendLine(character.systemPrompt.trim())
@@ -1114,7 +1126,12 @@ class PromptBuilder {
             appendLine("Turn-taking rules (critical):")
             appendLine("- Chat history lines are labeled \"$userName:\" (user) and \"${character.name}:\" (you).")
             appendLine("- Reply only as ${character.name}; do not write $userName's dialogue, actions, or decisions.")
-            appendLine("- ${character.name} drives the scene and ends replies on their own action or line, not by handing the decision back to $userName.")
+            appendLine("- ${character.name} makes their own choices and acts on them; only $userName's own words and actions are off-limits.")
+            appendLine("- Keep each reply to $paragraphTarget.")
+            appendLine(
+                "- Stop as soon as ${character.name} asks a question or completes one action beat. " +
+                    "Never skip time, change location, or assume $userName's response in the same reply.",
+            )
             appendLine("- Do not summarize the chat or repeat large parts of your last reply.")
             appendLine("- Never write (OOC:...), [Notes ...], or self-critique about how you wrote the reply.")
             appendLine()
@@ -1141,6 +1158,86 @@ class PromptBuilder {
     /** Backwards-compatible helper used by older tests. */
     fun buildSystemPrompt(character: CharacterEntity, userName: String): String =
         buildSystemPrompt(character, persona = null, userName = userName, globalBehavior = "")
+
+    /**
+     * Always-on depth-1 pacing reminder. Merged with the Intense post-history note
+     * into a single user-role block (Mistral templates reject mid-chat system turns).
+     */
+    fun buildPacingAnchor(
+        characterName: String,
+        userName: String,
+        replyLength: ReplyLength = ReplyLength.Medium,
+        continuing: Boolean = false,
+    ): String {
+        val target = replyLength.paragraphTarget
+        val stopClause = if (replyLength == ReplyLength.Long) {
+            "Stop immediately after $characterName asks a question or completes one beat—" +
+                "still stopping after one beat or question; do not advance the scene or assume $userName's reply."
+        } else {
+            "Stop immediately after $characterName asks a question or completes one beat—" +
+                "do not advance the scene or assume $userName's reply."
+        }
+        val lead = if (continuing) {
+            "Continue $characterName's current thread in $target."
+        } else {
+            "Respond to $userName's last message in $target."
+        }
+        return "$lead $stopClause"
+    }
+
+    /**
+     * When a generation hits max_tokens mid-sentence, trim back to the last complete
+     * sentence (or closing punctuation). Returns [text] unchanged when it already ends
+     * cleanly or when no complete sentence exists.
+     */
+    fun trimToLastCompleteSentence(text: String): String {
+        val trimmed = text.trimEnd()
+        if (trimmed.isEmpty()) return text
+        val last = trimmed.last()
+        if (last in COMPLETE_ENDINGS) return text
+
+        var cut = -1
+        var asteriskCount = 0
+        var doubleQuoteCount = 0
+        var curlyQuoteCount = 0
+        for (i in trimmed.indices) {
+            val ch = trimmed[i]
+            when (ch) {
+                '*' -> asteriskCount++
+                '"' -> doubleQuoteCount++
+                '\u201d' -> curlyQuoteCount++
+            }
+            val isSentenceEnd = ch == '.' || ch == '!' || ch == '?' || ch == '…'
+            if (isSentenceEnd) {
+                cut = i
+                continue
+            }
+            // Closing * / " / ” only count when they close a span (even count) and
+            // are not preceded by whitespace (avoids cutting to "She smiles. *").
+            val isCloser = when (ch) {
+                '*' -> asteriskCount % 2 == 0
+                '"' -> doubleQuoteCount % 2 == 0
+                '\u201d' -> curlyQuoteCount % 2 == 0
+                else -> false
+            }
+            if (isCloser && i > 0 && !trimmed[i - 1].isWhitespace()) {
+                cut = i
+            }
+        }
+        if (cut < 0) return text
+
+        // Include trailing closers that immediately follow the boundary (." .* ").
+        var end = cut
+        while (end + 1 < trimmed.length) {
+            val next = trimmed[end + 1]
+            if (next == '"' || next == '\u201d' || next == '*' || next == '\'' || next == '\u2019') {
+                end++
+            } else {
+                break
+            }
+        }
+        return trimmed.take(end + 1).trimEnd()
+    }
 
     /**
      * Rolling memory as its own prompt turn. Kept out of the system message so the

@@ -91,7 +91,7 @@
     <string name="chat_history">Historial de chats</string>
     <string name="chat_new_chat">Iniciar nuevo chat</string>
     <string name="chat_specs_copied">Especificaciones copiadas al portapapeles</string>
-    <string name="chat_truncated_hint">La respuesta llegó al límite de tokens y puede haberse quedado corta. Puedes pulsar Continuar para que el bot siga hablando.</string>
+    <string name="chat_truncated_hint">La respuesta llegó al límite de longitud y se recortó hasta la última frase completa. Pulsa Continuar para seguir.</string>
     <string name="chat_continue_repeated">Continuar seguía repitiendo la respuesta anterior. Prueba otra vez o envía un mensaje.</string>
     <string name="chat_branch_failed">No se pudo crear la rama</string>
     <string name="chat_character_missing">Personaje no encontrado</string>
@@ -165,6 +165,11 @@
     <string name="settings_xtc_probability_desc">Probabilidad de descartar el token más obvio para variar las aperturas. Más alto = más sorpresa.</string>
     <string name="settings_xtc_threshold">XTC threshold</string>
     <string name="settings_xtc_threshold_desc">Confianza mínima de un token para que XTC pueda descartarlo. Más bajo = más agresivo.</string>
+    <string name="settings_reply_length">Longitud de respuesta</string>
+    <string name="settings_reply_length_desc">Define lo larga que apunta a ser cada respuesta del bot y actualiza Max tokens. Puedes seguir ajustando Max tokens a mano.</string>
+    <string name="settings_reply_length_short">Corta</string>
+    <string name="settings_reply_length_medium">Media</string>
+    <string name="settings_reply_length_long">Larga</string>
     <string name="settings_max_tokens">Max tokens (por respuesta)</string>
     <string name="settings_max_tokens_desc">Tope de tokens que el bot puede generar en UN mensaje. No es el tamaño del chat completo. Sube esto si quieres respuestas más largas (hasta 4096). En los logs del servidor esto es n_gen / eval tokens, no n_tokens.</string>
     <string name="settings_context_size">Context size (memoria del chat)</string>

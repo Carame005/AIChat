@@ -449,6 +449,7 @@ class ChatRepository(
             continueRejectedOpening = continueRejectedOpening,
             systemPrefix = activePreset?.systemPrefix.orEmpty(),
             postHistoryNote = activePreset?.postHistoryDepth1.orEmpty(),
+            replyLength = settings.replyLength,
         )
 
         // Hard overflow: fold in the background when warranted. The prompt keeps the

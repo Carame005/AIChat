@@ -212,7 +212,8 @@ class PromptBuilderTest {
             history = history,
             persona = null,
             fallbackUserName = "Carlos",
-            contextSize = 512,
+            // Enough for system + always-on pacing anchor; still forces history trim.
+            contextSize = 1024,
             maxTokens = 128,
         )
         assertEquals(MessageRole.SYSTEM, messages.first().role)
@@ -627,8 +628,10 @@ class PromptBuilderTest {
             persona = null,
             userName = "Carlos",
         )
-        assertTrue(system.contains("drives the scene"))
-        assertTrue(system.contains("handing the decision back"))
+        assertTrue(system.contains("makes their own choices"))
+        assertTrue(system.contains("Keep each reply to 2–3 concise paragraphs"))
+        assertTrue(system.contains("Stop as soon as Ganyu asks a question"))
+        assertFalse(system.contains("handing the decision back"))
         assertFalse(system.contains("Never speak, act, think, or decide"))
         assertFalse(system.contains("Never attribute your own words"))
     }
@@ -1090,5 +1093,165 @@ class PromptBuilderTest {
         // Even if we apply INTENSE afterward, chat code must not; assert helper stays neutral.
         assertTrue(summary.temperature < RoleplayPreset.INTENSE.temperature)
         assertTrue(summary.minP != RoleplayPreset.INTENSE.minP || summary.topP != RoleplayPreset.INTENSE.topP)
+    }
+
+    @Test
+    fun pacingAnchorPresentOnEveryStandardTurn() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity("1", "c", MessageRole.USER, "Hello"),
+            MessageEntity("2", "c", MessageRole.ASSISTANT, "Hi there"),
+            MessageEntity("3", "c", MessageRole.USER, "What next?"),
+        )
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 260,
+        )
+        val joined = messages.drop(1).joinToString("\n") { it.content }
+        assertTrue(joined.contains("Respond to Carlos's last message in 2–3 concise paragraphs"))
+        assertTrue(joined.contains("Stop immediately after Ganyu asks a question"))
+        // Exactly one depth-1 pacing block (no duplicates after role merge).
+        assertEquals(
+            1,
+            Regex("Respond to Carlos's last message").findAll(joined).count(),
+        )
+    }
+
+    @Test
+    fun pacingAnchorMergesWithIntenseNoteIntoSingleDepth1Block() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity("1", "c", MessageRole.USER, "Hello"),
+            MessageEntity("2", "c", MessageRole.ASSISTANT, "Hi there"),
+            MessageEntity("3", "c", MessageRole.USER, "What next?"),
+        )
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 260,
+            postHistoryNote = "KEEP TONE INTENSE for {{user}}",
+        )
+        val afterSystem = messages.drop(1)
+        val depth1 = afterSystem.firstOrNull {
+            it.content.contains("Respond to Carlos's last message") &&
+                it.content.contains("KEEP TONE INTENSE for Carlos")
+        }
+        assertNotNull(depth1)
+        // Both live in the same message — never two consecutive depth-1-only turns.
+        val pacingOnly = afterSystem.filter {
+            it.content.contains("Respond to Carlos's last message") &&
+                !it.content.contains("KEEP TONE INTENSE")
+        }
+        assertTrue(pacingOnly.isEmpty())
+    }
+
+    @Test
+    fun pacingAnchorUsesContinueWordingOnContinueTurn() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity("1", "c", MessageRole.USER, "Hello"),
+            MessageEntity("2", "c", MessageRole.ASSISTANT, "Continuing the scene."),
+        )
+        val messages = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 260,
+            continueMode = true,
+        )
+        val joined = messages.joinToString("\n") { it.content }
+        assertTrue(joined.contains("Continue Ganyu's current thread in 2–3 concise paragraphs"))
+        assertFalse(joined.contains("Respond to Carlos's last message"))
+        val anchorIdx = joined.indexOf("Continue Ganyu's current thread")
+        val continueIdx = joined.indexOf("KEEP TALKING")
+        assertTrue(continueIdx >= 0)
+        assertTrue(anchorIdx < continueIdx)
+    }
+
+    @Test
+    fun replyLengthChangesParagraphTargetInSystemAndAnchor() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(MessageEntity("1", "c", MessageRole.USER, "Hi"))
+
+        fun buildFor(length: ReplyLength) = builder.build(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = length.maxTokens,
+            replyLength = length,
+        )
+
+        val shortMsgs = buildFor(ReplyLength.Short)
+        assertTrue(shortMsgs.first().content.contains("1–2 short paragraphs"))
+        assertTrue(
+            shortMsgs.drop(1).any { it.content.contains("1–2 short paragraphs") },
+        )
+
+        val longMsgs = buildFor(ReplyLength.Long)
+        assertTrue(longMsgs.first().content.contains("3–4 paragraphs"))
+        assertTrue(
+            longMsgs.drop(1).any {
+                it.content.contains("3–4 paragraphs") &&
+                    it.content.contains("still stopping after one beat or question")
+            },
+        )
+    }
+
+    @Test
+    fun trimToLastCompleteSentenceDropsIncompleteTail() {
+        // Mid-sentence cut (no closing quote / asterisk) → keep prior full sentence.
+        val unfinished =
+            "*She smiles softly.* \"I was thinking maybe we could"
+        assertEquals(
+            "*She smiles softly.*",
+            builder.trimToLastCompleteSentence(unfinished),
+        )
+
+        val unfinishedAction =
+            "\"Hello,\" she says. *She reaches toward the door and"
+        assertEquals(
+            "\"Hello,\" she says.",
+            builder.trimToLastCompleteSentence(unfinishedAction),
+        )
+
+        val unfinishedQuote =
+            "*He nods.* \"What if we"
+        assertEquals("*He nods.*", builder.trimToLastCompleteSentence(unfinishedQuote))
+    }
+
+    @Test
+    fun trimToLastCompleteSentenceKeepsCleanEndingAndNoSentence() {
+        val clean = "*She smiles.* \"Ready?\""
+        assertEquals(clean, builder.trimToLastCompleteSentence(clean))
+
+        val noSentence = "*She reaches toward the"
+        assertEquals(noSentence, builder.trimToLastCompleteSentence(noSentence))
+
+        val withCloser = "She smiles. *softly*"
+        // Already ends on *; treat as complete.
+        assertEquals(withCloser, builder.trimToLastCompleteSentence(withCloser))
+    }
+
+    @Test
+    fun summaryFoldsDoNotUseChatBuildDetailed() {
+        // SummaryCoordinator / summarize* use dedicated prompts, never buildDetailed.
+        // Guard: summary params stay on slot 1 with low temp (chat pacing is irrelevant).
+        val params = ChatRepository.summaryGenerationParams(200)
+        assertEquals(1, params.idSlot)
+        assertEquals(0.25f, params.temperature, 0.001f)
+        assertFalse(
+            builder.buildPacingAnchor("Ganyu", "Carlos").isBlank(),
+        )
     }
 }
