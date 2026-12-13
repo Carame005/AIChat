@@ -61,6 +61,8 @@ if not defined BATCH set "BATCH=2048"
 
 set "LOG_DIR=%~dp0logs"
 set "LOG_FILE=%LOG_DIR%\llama-server.log"
+set "ANDROID_LOG_DIR=%LOG_DIR%\android"
+set "LOG_RECEIVER_PORT=8082"
 set "DIAG_FILE=%LOG_DIR%\preflight.log"
 REM 0 = quiet-ish; 1 = device/fit/offload; 2 = also logs prompt eval timings
 REM (use 2 to diagnose slow turns: compare "prompt eval time" early vs late in a chat)
@@ -97,6 +99,25 @@ if defined KV_QUANT (
 )
 
 if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
+if not exist "%ANDROID_LOG_DIR%" mkdir "%ANDROID_LOG_DIR%"
+
+REM Android app log sync (HTTP :8082) — same API key as llama-server
+set "LOG_RECEIVER_PY=%~dp0caramel-log-receiver.py"
+if exist "%LOG_RECEIVER_PY%" (
+    where python >nul 2>&1
+    if not errorlevel 1 (
+        for /f "tokens=5" %%p in ('netstat -ano ^| findstr /R /C:":%LOG_RECEIVER_PORT% .*LISTENING"') do (
+            echo Log receiver port %LOG_RECEIVER_PORT% in use by PID %%p - stopping it...
+            taskkill /F /PID %%p >nul 2>&1
+        )
+        echo Starting Android log receiver on port %LOG_RECEIVER_PORT% -^> %ANDROID_LOG_DIR%
+        start "CaramelAI Log Receiver" /MIN python "%LOG_RECEIVER_PY%" --host %HOST% --port %LOG_RECEIVER_PORT% --api-key %API_KEY% --dir "%ANDROID_LOG_DIR%"
+    ) else (
+        echo NOTE: Python not found; Android logs will not auto-save to PC. Install Python 3 or run caramel-log-receiver.py manually.
+    )
+) else (
+    echo NOTE: %LOG_RECEIVER_PY% missing; Android log receiver not started.
+)
 
 echo ========================================
 echo CaramelAI llama-server preflight
@@ -150,6 +171,7 @@ echo KV: %KV_DESC%
 echo API key: %API_KEY%
 echo Chat template: per-GGUF via --jinja (Mistral Instruct for Chaos, ChatML for Reforged)
 echo Logging to: %LOG_FILE%  verbosity %LOG_VERBOSITY%
+echo Android app logs: %ANDROID_LOG_DIR%  ^(receiver :%LOG_RECEIVER_PORT%^)
 echo Preflight: %DIAG_FILE%
 echo.
 echo Models load when the app sends the first chat for that model id.

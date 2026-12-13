@@ -7,22 +7,25 @@ import com.example.caramelai.core.logging.AppInfo
 import com.example.caramelai.core.logging.AppLogger
 import com.example.caramelai.core.logging.LogCategory
 import com.example.caramelai.core.logging.LogConfig
+import com.example.caramelai.core.logging.PcLogSync
 import com.example.caramelai.data.settings.AppLanguage
 import com.example.caramelai.di.AppContainer
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-
 class CaramelApp : Application() {
     lateinit var container: AppContainer
         private set
 
     private lateinit var logger: AppLogger
+    private lateinit var pcLogSync: PcLogSync
 
     override fun onCreate() {
         super.onCreate()
         logger = AppLogger.create(this, LogConfig())
         installCrashHandler()
         container = AppContainer(this, logger)
+        pcLogSync = PcLogSync(this, container.settingsRepository, logger)
+        pcLogSync.start()
         logger.sessionStart(AppInfo.snapshot(this))
 
         // Apply saved language once. Do NOT also apply a placeholder in MainActivity —
@@ -50,6 +53,9 @@ class CaramelApp : Application() {
             "onTrimMemory",
             fields = linkedMapOf("level" to level, "name" to trimName(level)),
         )
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND && ::pcLogSync.isInitialized) {
+            runBlocking { kotlin.runCatching { pcLogSync.uploadPending() } }
+        }
     }
 
     override fun onLowMemory() {
@@ -71,6 +77,9 @@ class CaramelApp : Application() {
                 )
             }
             logger.flushBlocking()
+            if (::pcLogSync.isInitialized) {
+                runBlocking { kotlin.runCatching { pcLogSync.uploadPending() } }
+            }
             if (previousHandler != null) {
                 previousHandler.uncaughtException(thread, error)
             } else {

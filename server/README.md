@@ -64,7 +64,8 @@ CUDA must actually initialize (matching Windows CUDA build + cudart + driver). O
    ([releases](https://github.com/ggml-org/llama.cpp/releases)):
    - Driver CUDA 12.x → `win-cuda-12.4` + `cudart-...-cuda-12.4`
    - Driver CUDA 13.x → `win-cuda-13.5` + `cudart-...-cuda-13.5`
-4. Allow inbound TCP **8081** on the **Private** firewall profile only.
+4. Allow inbound TCP **8081** and **8082** on the **Private** firewall profile only  
+   (8081 = llama-server, 8082 = Android log receiver).
 5. Start:
    ```bat
    start-server.bat
@@ -76,6 +77,8 @@ Parallel: `-np 2 --kv-unified` (~0.6–1 GB extra VRAM vs `-np 1 -c 8192` on Q4)
 KV cache: quantized **q8_0** for K and V (`--cache-type-k q8_0 --cache-type-v q8_0 -fa on`), ~0.5–0.8 GB less VRAM. Set `KV_QUANT=` (empty) in `start-server.bat` to disable.
 
 Logs: `logs\preflight.log`, `logs\llama-server.log` (`LOG_VERBOSITY=2` includes prompt eval timings when the binary writes them to `--log-file`).
+
+**Android app logs (auto):** `start-server.bat` also launches `caramel-log-receiver.py` on port **8082** (needs Python 3). The app tails `caramel.log` every ~15s and POSTs to `/v1/client-logs` with the same API key. Files land in `logs\android\{deviceId}.log` (one file per phone).
 
 ## App settings
 

@@ -22,12 +22,15 @@ import com.example.caramelai.data.remote.LlmRequestIds
 import com.example.caramelai.data.settings.AppSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ChatRepository(
     private val characterRepository: CharacterRepository,
@@ -1150,13 +1153,37 @@ class ChatRepository(
         val reqId = LlmRequestIds.next("c")
         val startedAt = System.nanoTime()
         return try {
-            inferenceLane.runSummaryWhenIdle(foldId) { preempted, _ ->
+            inferenceLane.runSummaryWhenIdle(foldId) { preempted, registerHttpCancel ->
                 if (preempted.get() || inferenceLane.isChatActive) {
                     error(InferenceLane.PREEMPTED_MESSAGE)
                 }
-                completeWithRetry(
-                    settings, messages, params, reqId, foldId, maxTokens, prompt, startedAt,
-                )
+                coroutineScope {
+                    val job = async {
+                        completeWithRetry(
+                            settings,
+                            messages,
+                            params,
+                            reqId,
+                            foldId,
+                            maxTokens,
+                            prompt,
+                            startedAt,
+                            preempted,
+                        )
+                    }
+                    registerHttpCancel { job.cancel(CancellationException(InferenceLane.PREEMPTED_MESSAGE)) }
+                    if (preempted.get() || inferenceLane.isChatActive) {
+                        job.cancel(CancellationException(InferenceLane.PREEMPTED_MESSAGE))
+                    }
+                    try {
+                        job.await()
+                    } catch (cancelled: CancellationException) {
+                        if (preempted.get()) {
+                            error(InferenceLane.PREEMPTED_MESSAGE)
+                        }
+                        throw cancelled
+                    }
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1199,9 +1226,13 @@ class ChatRepository(
         maxTokens: Int,
         prompt: String,
         startedAt: Long,
+        preempted: AtomicBoolean? = null,
     ): CompletionFoldResult {
         var attempt = 0
         while (true) {
+            if (preempted?.get() == true) {
+                error(InferenceLane.PREEMPTED_MESSAGE)
+            }
             val result = llmClient.completeDetailed(
                 baseUrl = settings.baseUrl,
                 apiKey = settings.apiKey,
@@ -1241,9 +1272,12 @@ class ChatRepository(
                     )
                     return CompletionFoldResult(SummaryStatus.OK, completion = completion)
                 },
-                onFailure = { error ->
-                    val errClass = (error as? LlmException)?.errorClass
-                        ?: LlmErrorClass.from(null, error.message, error)
+                onFailure = { failure ->
+                    if (preempted?.get() == true) {
+                        error(InferenceLane.PREEMPTED_MESSAGE)
+                    }
+                    val errClass = (failure as? LlmException)?.errorClass
+                        ?: LlmErrorClass.from(null, failure.message, failure)
                     if (errClass == LlmErrorClass.HTTP_503 && attempt < 1) {
                         attempt++
                         logger.w(
@@ -1257,7 +1291,7 @@ class ChatRepository(
                     logger.e(
                         LogCategory.SUMMARY,
                         "fold.fail",
-                        error,
+                        failure,
                         fields = linkedMapOf(
                             "foldId" to foldId,
                             "reqId" to reqId,

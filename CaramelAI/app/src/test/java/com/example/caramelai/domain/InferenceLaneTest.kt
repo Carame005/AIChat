@@ -81,6 +81,54 @@ class InferenceLaneTest {
     }
 
     @Test
+    fun beginChatInvokesRegisteredHttpCancel() = runBlocking {
+        val lane = InferenceLane()
+        var httpCancelled = false
+        val result = async {
+            try {
+                lane.runSummaryWhenIdle("f1") { _, registerHttpCancel ->
+                    registerHttpCancel { httpCancelled = true }
+                    delay(5_000)
+                    "ok"
+                }
+            } catch (t: Throwable) {
+                t.message
+            }
+        }
+        delay(30)
+        lane.beginChat("g2")
+        assertEquals(InferenceLane.PREEMPTED_MESSAGE, result.await())
+        assertTrue("expected HTTP cancel callback", httpCancelled)
+        lane.endChat("g2")
+    }
+
+    @Test
+    fun preemptedWhenHttpCancelRegisteredAfterChatBegins() = runBlocking {
+        val lane = InferenceLane()
+        var cancelled = false
+        val result = async {
+            try {
+                lane.runSummaryWhenIdle("f1") { preempted, registerHttpCancel ->
+                    delay(80)
+                    registerHttpCancel { cancelled = true }
+                    if (preempted.get() || lane.isChatActive) {
+                        cancelled = true
+                        error(InferenceLane.PREEMPTED_MESSAGE)
+                    }
+                    "ok"
+                }
+            } catch (t: Throwable) {
+                t.message
+            }
+        }
+        delay(30)
+        lane.beginChat("g2")
+        assertEquals(InferenceLane.PREEMPTED_MESSAGE, result.await())
+        assertTrue(cancelled)
+        lane.endChat("g2")
+    }
+
+    @Test
     fun preemptIncrementsCounter() = runBlocking {
         val lane = InferenceLane()
         val before = lane.preemptTotal()
