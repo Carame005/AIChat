@@ -372,6 +372,12 @@ class ChatViewModel(
         }
     }
 
+    fun renameConversation(id: String, title: String) {
+        viewModelScope.launch {
+            chatRepository.renameConversation(id, title)
+        }
+    }
+
     fun branchFrom(messageId: String) {
         viewModelScope.launch {
             runCatching {

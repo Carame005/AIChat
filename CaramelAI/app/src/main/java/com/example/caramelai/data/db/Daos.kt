@@ -16,6 +16,7 @@ data class CharacterWithActivity(
     val personality: String,
     val scenario: String,
     val greeting: String,
+    val alternateGreetingsJson: String,
     val exampleDialogue: String,
     val systemPrompt: String,
     val createdAt: Long,
@@ -171,6 +172,15 @@ interface ConversationDao {
     )
     suspend fun updateDarkPreset(id: String, enabled: Boolean, updatedAt: Long)
 
+    @Query(
+        """
+        UPDATE conversations
+        SET title = :title, updatedAt = :updatedAt
+        WHERE id = :id
+        """,
+    )
+    suspend fun updateTitle(id: String, title: String, updatedAt: Long)
+
     @Query("UPDATE conversations SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touch(id: String, updatedAt: Long)
 
@@ -194,6 +204,16 @@ interface MessageDao {
 
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC")
     suspend fun getByConversation(conversationId: String): List<MessageEntity>
+
+    @Query(
+        """
+        SELECT * FROM messages
+        WHERE conversationId = :conversationId
+        ORDER BY createdAt DESC
+        LIMIT 1
+        """,
+    )
+    suspend fun getLast(conversationId: String): MessageEntity?
 
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): MessageEntity?

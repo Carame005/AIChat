@@ -25,6 +25,7 @@ class AppViewModelFactory(
 
             modelClass.isAssignableFrom(CharacterListViewModel::class.java) ->
                 CharacterListViewModel(
+                    application = container.application,
                     characterRepository = container.characterRepository,
                     chatRepository = container.chatRepository,
                     settingsRepository = container.settingsRepository,

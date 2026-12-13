@@ -26,6 +26,7 @@ data class PersonaEditorUiState(
     val description: String = "",
     val isDefault: Boolean = false,
     val loaded: Boolean = false,
+    val isDirty: Boolean = false,
 )
 
 class PersonaEditorViewModel(
@@ -37,6 +38,9 @@ class PersonaEditorViewModel(
     private val _uiState = MutableStateFlow(PersonaEditorUiState(id = personaId))
     val uiState: StateFlow<PersonaEditorUiState> = _uiState.asStateFlow()
 
+    private var savedSnapshot: PersonaEditorUiState? = null
+    private var hydrateFromDb = true
+
     private val _events = MutableSharedFlow<EditorEvent>()
     val events: SharedFlow<EditorEvent> = _events.asSharedFlow()
 
@@ -47,27 +51,30 @@ class PersonaEditorViewModel(
         viewModelScope.launch {
             val defaultId = settingsRepository.settings.first().defaultPersonaId
             personaRepository.observeById(personaId).collect { persona ->
-                if (persona != null) {
-                    _uiState.value = PersonaEditorUiState(
+                if (persona != null && hydrateFromDb) {
+                    val mapped = PersonaEditorUiState(
                         id = persona.id,
                         name = persona.name,
                         avatarUri = persona.avatarUri,
                         description = persona.description,
                         isDefault = defaultId == persona.id,
                         loaded = true,
+                        isDirty = false,
                     )
+                    savedSnapshot = mapped
+                    _uiState.value = mapped
                 }
             }
         }
     }
 
-    fun updateName(value: String) = _uiState.update { it.copy(name = value.take(20)) }
-    fun updateAvatarUri(value: String?) = _uiState.update { it.copy(avatarUri = value) }
-    fun updateDescription(value: String) = _uiState.update { it.copy(description = value.take(750)) }
-    fun updateDefault(value: Boolean) = _uiState.update { it.copy(isDefault = value) }
+    fun updateName(value: String) = edit { it.copy(name = value.take(20)) }
+    fun updateAvatarUri(value: String?) = edit { it.copy(avatarUri = value) }
+    fun updateDescription(value: String) = edit { it.copy(description = value.take(750)) }
+    fun updateDefault(value: Boolean) = edit { it.copy(isDefault = value) }
 
     fun appendChip(text: String) {
-        _uiState.update {
+        edit {
             val spacer = if (it.description.isBlank() || it.description.endsWith(" ")) "" else " "
             it.copy(description = (it.description + spacer + text).take(750))
         }
@@ -84,6 +91,7 @@ class PersonaEditorViewModel(
                 )
                 return@launch
             }
+            hydrateFromDb = false
             personaRepository.save(
                 PersonaEntity(
                     id = state.id,
@@ -98,6 +106,9 @@ class PersonaEditorViewModel(
                 currentDefault == state.id && !state.isDefault ->
                     settingsRepository.update { it.copy(defaultPersonaId = null) }
             }
+            savedSnapshot = state.copy(isDirty = false, loaded = true)
+            _uiState.update { it.copy(isDirty = false) }
+            hydrateFromDb = true
             _events.emit(EditorEvent.Saved)
         }
     }
@@ -112,6 +123,19 @@ class PersonaEditorViewModel(
             _events.emit(EditorEvent.Deleted)
         }
     }
+
+    private fun edit(transform: (PersonaEditorUiState) -> PersonaEditorUiState) {
+        _uiState.update { current ->
+            val next = transform(current)
+            next.copy(isDirty = savedSnapshot?.contentEquals(next) != true)
+        }
+    }
+
+    private fun PersonaEditorUiState.contentEquals(other: PersonaEditorUiState): Boolean =
+        name == other.name &&
+            avatarUri == other.avatarUri &&
+            description == other.description &&
+            isDefault == other.isDefault
 
     sealed interface EditorEvent {
         data object Saved : EditorEvent

@@ -51,6 +51,12 @@ class ConversationListViewModel(
         }
     }
 
+    fun renameChat(id: String, title: String) {
+        viewModelScope.launch {
+            chatRepository.renameConversation(id, title)
+        }
+    }
+
     sealed interface ConversationListEvent {
         data class OpenChat(val conversationId: String) : ConversationListEvent
     }

@@ -79,15 +79,24 @@ class ChatRepository(
             useDarkPreset = useDarkPreset,
         )
         conversationDao.upsert(conversation)
-        if (character.greeting.isNotBlank()) {
+        val greetings = buildList {
+            if (character.greeting.isNotBlank()) add(character.greeting)
+            addAll(
+                MessageVariants.decode(character.alternateGreetingsJson)
+                    .filter { it.isNotBlank() },
+            )
+        }
+        if (greetings.isNotEmpty()) {
+            val base = MessageEntity(
+                id = UUID.randomUUID().toString(),
+                conversationId = conversation.id,
+                role = MessageRole.ASSISTANT,
+                content = greetings.first(),
+                createdAt = now,
+            )
             messageDao.upsert(
-                MessageEntity(
-                    id = UUID.randomUUID().toString(),
-                    conversationId = conversation.id,
-                    role = MessageRole.ASSISTANT,
-                    content = character.greeting,
-                    createdAt = now,
-                ),
+                if (greetings.size == 1) base
+                else MessageVariants.withActive(base, greetings, activeIndex = 0),
             )
         }
         return conversation
@@ -236,8 +245,7 @@ class ChatRepository(
     }
 
     suspend fun deleteLastAssistantMessage(conversationId: String): Boolean {
-        val messages = messageDao.getByConversation(conversationId)
-        val last = messages.lastOrNull() ?: return false
+        val last = messageDao.getLast(conversationId) ?: return false
         if (last.role != MessageRole.ASSISTANT) return false
         messageDao.deleteById(last.id)
         touchConversation(conversationId)
@@ -245,7 +253,17 @@ class ChatRepository(
     }
 
     suspend fun getLastMessage(conversationId: String): MessageEntity? =
-        messageDao.getByConversation(conversationId).lastOrNull()
+        messageDao.getLast(conversationId)
+
+    suspend fun renameConversation(conversationId: String, title: String) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) return
+        conversationDao.updateTitle(
+            id = conversationId,
+            title = trimmed,
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
 
     suspend fun getMessagesSnapshot(conversationId: String): List<MessageEntity> =
         messageDao.getByConversation(conversationId)

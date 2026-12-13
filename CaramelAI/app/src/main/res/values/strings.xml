@@ -29,9 +29,16 @@
     <string name="cd_toggle_layout">Toggle layout</string>
     <string name="cd_import">Import</string>
     <string name="cd_new_character">New character</string>
+    <string name="cd_search_characters">Search characters</string>
+    <string name="cd_clear_search">Clear search</string>
+    <string name="characters_search_placeholder">Search by name</string>
+    <string name="characters_search_empty">No bots match “%1$s”</string>
     <string name="characters_delete_title">Delete %1$s?</string>
     <string name="characters_delete_body">The character and all of its chats will be removed.</string>
     <string name="characters_imported">Imported %1$s</string>
+    <string name="characters_import_read_failed">Could not read character file</string>
+    <string name="characters_import_failed">Import failed</string>
+    <string name="characters_import_too_large">Character file is too large (max 5 MB)</string>
 
     <!-- Character editor -->
     <string name="editor_step_identity">Identity</string>
@@ -50,6 +57,13 @@
     <string name="editor_scenario_placeholder">Scene context</string>
     <string name="editor_greeting">First message</string>
     <string name="editor_greeting_placeholder">Opening message that starts conversations</string>
+    <string name="editor_greeting_alternate">Alternate first message %1$d</string>
+    <string name="editor_greeting_add">Add alternate first message</string>
+    <string name="editor_greeting_remove">Remove</string>
+    <string name="editor_greeting_help">Multiple first messages become switchable versions when a new chat starts. Existing chats are not changed.</string>
+    <string name="editor_discard_title">Discard changes?</string>
+    <string name="editor_discard_body">You have unsaved edits. Leave without saving?</string>
+    <string name="editor_discard_confirm">Discard</string>
     <string name="editor_example">Memory / example dialogue</string>
     <string name="editor_example_placeholder">Background, traits, or other details to remember</string>
     <string name="editor_system_prompt">System prompt (optional)</string>
@@ -81,6 +95,8 @@
     <string name="persona_chip_appearance_prefix">Appearance: </string>
     <string name="persona_chip_species_prefix">Species: </string>
     <string name="persona_default_for_chats">Default for all chats</string>
+    <string name="persona_delete_title">Delete this persona?</string>
+    <string name="persona_delete_body">The persona will be removed. Chats that used it keep their history.</string>
 
     <!-- Chat -->
     <string name="chat_fallback_title">Chat</string>
@@ -97,6 +113,18 @@
     <string name="chat_view_character">View character profile</string>
     <string name="chat_history">Chat history</string>
     <string name="chat_new_chat">Start new chat</string>
+    <string name="chat_rename">Rename</string>
+    <string name="chat_rename_title">Rename chat</string>
+    <string name="chat_rename_hint">Chat title</string>
+    <string name="chat_delete_confirm_title">Delete this chat?</string>
+    <string name="chat_delete_confirm_body">This conversation and all of its messages will be removed.</string>
+    <string name="chat_delete_message_title">Delete message?</string>
+    <string name="chat_delete_message_body">This message will be removed.</string>
+    <string name="chat_delete_message_with_later">This message and the %1$d messages after it will be removed.</string>
+    <string name="chat_copy">Copy</string>
+    <string name="chat_copied">Copied</string>
+    <string name="chat_empty_hint">Send a message to start the story with %1$s</string>
+    <string name="cd_scroll_to_bottom">Scroll to bottom</string>
     <string name="chat_specs_copied">Character card copied to clipboard</string>
     <string name="chat_truncated_hint">Reply reached the length limit and was trimmed to the last full sentence. Tap Continue to keep going.</string>
     <string name="chat_continue_repeated">Continue kept repeating the previous reply. Try again or send a message.</string>

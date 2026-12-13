@@ -17,6 +17,8 @@ data class CharacterEntity(
     val personality: String = "",
     val scenario: String = "",
     val greeting: String = "",
+    /** JSON array of alternate first messages (Character Card V2 alternate_greetings). */
+    val alternateGreetingsJson: String = "[]",
     val exampleDialogue: String = "",
     val systemPrompt: String = "",
     val createdAt: Long = System.currentTimeMillis(),

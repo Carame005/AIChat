@@ -43,6 +43,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -217,6 +219,7 @@ fun CaramelTextField(
     singleLine: Boolean = false,
     maxLength: Int? = null,
     enabled: Boolean = true,
+    focusRequester: FocusRequester? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val colors = LocalCaramelColors.current
@@ -260,6 +263,7 @@ fun CaramelTextField(
                 cursorBrush = SolidColor(colors.accentStart),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
                     .then(if (singleLine) Modifier else Modifier.heightIn(max = 168.dp)),
                 decorationBox = { inner ->
                     Box {

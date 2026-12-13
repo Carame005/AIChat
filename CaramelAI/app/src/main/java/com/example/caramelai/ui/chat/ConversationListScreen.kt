@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -22,6 +23,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,8 +36,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.caramelai.R
 import com.example.caramelai.data.db.ConversationEntity
 import java.text.DateFormat
 import java.util.Date
@@ -51,6 +55,9 @@ fun ConversationListScreen(
     val character by viewModel.character.collectAsStateWithLifecycle()
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     var pendingDelete by remember { mutableStateOf<ConversationEntity?>(null) }
+    var pendingRename by remember { mutableStateOf<ConversationEntity?>(null) }
+    var actionTarget by remember { mutableStateOf<ConversationEntity?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
     val dateFormat = remember {
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
     }
@@ -67,22 +74,25 @@ fun ConversationListScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(character?.name ?: "Chats") },
+                title = { Text(character?.name ?: stringResource(R.string.nav_chats)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.cd_back),
+                        )
                     }
                 },
                 actions = {
                     IconButton(onClick = onEditCharacter) {
-                        Icon(Icons.Default.Edit, contentDescription = "Edit character")
+                        Icon(Icons.Default.Edit, contentDescription = stringResource(R.string.action_edit))
                     }
                 },
             )
         },
         floatingActionButton = {
             FloatingActionButton(onClick = viewModel::createChat) {
-                Icon(Icons.Default.Add, contentDescription = "New chat")
+                Icon(Icons.Default.Add, contentDescription = stringResource(R.string.chat_new_chat))
             }
         },
     ) { padding ->
@@ -94,7 +104,7 @@ fun ConversationListScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "Start a new chat",
+                    text = stringResource(R.string.chat_new_chat),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -106,13 +116,17 @@ fun ConversationListScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(conversations, key = { it.id }) { conversation ->
+                items(
+                    conversations,
+                    key = { it.id },
+                    contentType = { "conversation" },
+                ) { conversation ->
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .combinedClickable(
                                 onClick = { onOpenChat(conversation.id) },
-                                onLongClick = { pendingDelete = conversation },
+                                onLongClick = { actionTarget = conversation },
                             ),
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
@@ -132,19 +146,88 @@ fun ConversationListScreen(
         }
     }
 
+    actionTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { actionTarget = null },
+            title = { Text(target.title) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            renameDraft = target.title
+                            pendingRename = target
+                            actionTarget = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = null)
+                        Text("  ${stringResource(R.string.chat_rename)}")
+                    }
+                    TextButton(
+                        onClick = {
+                            pendingDelete = target
+                            actionTarget = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null)
+                        Text("  ${stringResource(R.string.action_delete)}")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionTarget = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    pendingRename?.let { conversation ->
+        AlertDialog(
+            onDismissRequest = { pendingRename = null },
+            title = { Text(stringResource(R.string.chat_rename_title)) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    label = { Text(stringResource(R.string.chat_rename_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.renameChat(conversation.id, renameDraft)
+                        pendingRename = null
+                    },
+                    enabled = renameDraft.trim().isNotEmpty(),
+                ) { Text(stringResource(R.string.action_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRename = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
     pendingDelete?.let { conversation ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
-            title = { Text("Delete chat?") },
-            text = { Text("This cannot be undone.") },
+            title = { Text(stringResource(R.string.chat_delete_confirm_title)) },
+            text = { Text(stringResource(R.string.chat_delete_confirm_body)) },
             confirmButton = {
                 TextButton(onClick = {
                     viewModel.deleteChat(conversation.id)
                     pendingDelete = null
-                }) { Text("Delete") }
+                }) { Text(stringResource(R.string.action_delete)) }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             },
         )
     }

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
@@ -28,7 +30,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +60,13 @@ fun CharacterEditorScreen(
     val colors = LocalCaramelColors.current
     val savedMessage = stringResource(R.string.editor_saved)
     val jsonCopiedMessage = stringResource(R.string.editor_json_copied)
+    var showDiscardDialog by remember { mutableStateOf(false) }
+
+    fun requestBack() {
+        if (state.isDirty) showDiscardDialog = true else onBack()
+    }
+
+    BackHandler(onBack = ::requestBack)
 
     val avatarLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -109,7 +120,7 @@ fun CharacterEditorScreen(
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = onBack) {
+                TextButton(onClick = ::requestBack) {
                     Text(stringResource(R.string.action_cancel))
                 }
             }
@@ -220,6 +231,40 @@ fun CharacterEditorScreen(
                             onValueChange = viewModel::updateGreeting,
                             onGenerate = { viewModel.generateField(CharacterField.Greeting) },
                         )
+                        Text(
+                            text = stringResource(R.string.editor_greeting_help),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.muted,
+                        )
+                        state.alternateGreetings.forEachIndexed { index, greeting ->
+                            GenerateableField(
+                                label = stringResource(R.string.editor_greeting_alternate, index + 1),
+                                value = greeting,
+                                placeholder = stringResource(R.string.editor_greeting_placeholder),
+                                minLines = 3,
+                                generating = state.generatingField == CharacterField.AlternateGreeting &&
+                                    state.generatingAlternateIndex == index,
+                                onValueChange = { viewModel.updateAlternateGreeting(index, it) },
+                                onGenerate = {
+                                    viewModel.generateField(
+                                        CharacterField.AlternateGreeting,
+                                        alternateIndex = index,
+                                    )
+                                },
+                                trailingAction = {
+                                    FieldActionChip(
+                                        text = stringResource(R.string.editor_greeting_remove),
+                                        onClick = { viewModel.removeAlternateGreeting(index) },
+                                    )
+                                },
+                            )
+                        }
+                        CaramelButton(
+                            text = stringResource(R.string.editor_greeting_add),
+                            onClick = viewModel::addAlternateGreeting,
+                            style = CaramelButtonStyle.Secondary,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                         GenerateableField(
                             label = stringResource(R.string.editor_example),
                             value = state.exampleDialogue,
@@ -281,6 +326,25 @@ fun CharacterEditorScreen(
         }
         SnackbarHost(hostState = snackbar, modifier = Modifier.align(Alignment.BottomCenter))
     }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text(stringResource(R.string.editor_discard_title)) },
+            text = { Text(stringResource(R.string.editor_discard_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDiscardDialog = false
+                    onBack()
+                }) { Text(stringResource(R.string.editor_discard_confirm)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -293,6 +357,7 @@ private fun GenerateableField(
     onGenerate: () -> Unit,
     minLines: Int = 1,
     singleLine: Boolean = false,
+    trailingAction: (@Composable () -> Unit)? = null,
 ) {
     val generateLabel = stringResource(R.string.editor_generate)
     CaramelTextField(
@@ -304,6 +369,7 @@ private fun GenerateableField(
         singleLine = singleLine,
         modifier = Modifier.fillMaxWidth(),
         actions = {
+            trailingAction?.invoke()
             if (generating) {
                 CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
             } else {

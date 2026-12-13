@@ -25,9 +25,16 @@
     <string name="cd_toggle_layout">Cambiar vista</string>
     <string name="cd_import">Importar</string>
     <string name="cd_new_character">Nuevo personaje</string>
+    <string name="cd_search_characters">Buscar personajes</string>
+    <string name="cd_clear_search">Limpiar búsqueda</string>
+    <string name="characters_search_placeholder">Buscar por nombre</string>
+    <string name="characters_search_empty">Ningún bot coincide con «%1$s»</string>
     <string name="characters_delete_title">¿Borrar %1$s?</string>
     <string name="characters_delete_body">Se eliminará el personaje y todos sus chats.</string>
     <string name="characters_imported">Importado %1$s</string>
+    <string name="characters_import_read_failed">No se pudo leer el archivo del personaje</string>
+    <string name="characters_import_failed">Falló la importación</string>
+    <string name="characters_import_too_large">El archivo del personaje es demasiado grande (máx. 5 MB)</string>
 
     <string name="editor_step_identity">Identidad</string>
     <string name="editor_step_personality">Personalidad</string>
@@ -45,6 +52,13 @@
     <string name="editor_scenario_placeholder">Contexto de la escena</string>
     <string name="editor_greeting">Primer mensaje</string>
     <string name="editor_greeting_placeholder">El primer mensaje con el que abre conversaciones</string>
+    <string name="editor_greeting_alternate">Primer mensaje alternativo %1$d</string>
+    <string name="editor_greeting_add">Añadir primer mensaje alternativo</string>
+    <string name="editor_greeting_remove">Quitar</string>
+    <string name="editor_greeting_help">Varios primeros mensajes se pueden cambiar al empezar un chat nuevo. Los chats ya creados no cambian.</string>
+    <string name="editor_discard_title">¿Descartar cambios?</string>
+    <string name="editor_discard_body">Tienes cambios sin guardar. ¿Salir sin guardar?</string>
+    <string name="editor_discard_confirm">Descartar</string>
     <string name="editor_example">Memoria / diálogo de ejemplo</string>
     <string name="editor_example_placeholder">Trasfondo, rasgos u otros detalles a recordar</string>
     <string name="editor_system_prompt">System prompt (opcional)</string>
@@ -75,6 +89,8 @@
     <string name="persona_chip_appearance_prefix">Aspecto: </string>
     <string name="persona_chip_species_prefix">Especie: </string>
     <string name="persona_default_for_chats">Predeterminado para todos los chats</string>
+    <string name="persona_delete_title">¿Borrar esta persona?</string>
+    <string name="persona_delete_body">Se eliminará la persona. Los chats que la usaban conservan su historial.</string>
 
     <string name="chat_fallback_title">Chat</string>
     <string name="cd_send">Enviar</string>
@@ -90,6 +106,18 @@
     <string name="chat_view_character">Ver perfil del personaje</string>
     <string name="chat_history">Historial de chats</string>
     <string name="chat_new_chat">Iniciar nuevo chat</string>
+    <string name="chat_rename">Renombrar</string>
+    <string name="chat_rename_title">Renombrar chat</string>
+    <string name="chat_rename_hint">Título del chat</string>
+    <string name="chat_delete_confirm_title">¿Borrar este chat?</string>
+    <string name="chat_delete_confirm_body">Se eliminará la conversación y todos sus mensajes.</string>
+    <string name="chat_delete_message_title">¿Borrar mensaje?</string>
+    <string name="chat_delete_message_body">Se eliminará este mensaje.</string>
+    <string name="chat_delete_message_with_later">Se eliminará este mensaje y los %1$d posteriores.</string>
+    <string name="chat_copy">Copiar</string>
+    <string name="chat_copied">Copiado</string>
+    <string name="chat_empty_hint">Escribe algo para empezar la historia con %1$s</string>
+    <string name="cd_scroll_to_bottom">Ir al final</string>
     <string name="chat_specs_copied">Especificaciones copiadas al portapapeles</string>
     <string name="chat_truncated_hint">La respuesta llegó al límite de longitud y se recortó hasta la última frase completa. Pulsa Continuar para seguir.</string>
     <string name="chat_continue_repeated">Continuar seguía repitiendo la respuesta anterior. Prueba otra vez o envía un mensaje.</string>

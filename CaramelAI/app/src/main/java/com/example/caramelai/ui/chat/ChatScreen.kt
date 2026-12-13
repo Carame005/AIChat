@@ -3,6 +3,7 @@ package com.example.caramelai.ui.chat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Share
@@ -55,6 +57,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -62,9 +65,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,6 +86,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.caramelai.R
 import com.example.caramelai.data.db.CharacterEntity
+import com.example.caramelai.data.db.ConversationEntity
 import com.example.caramelai.data.db.MessageEntity
 import com.example.caramelai.data.db.MessageRole
 import com.example.caramelai.data.db.MessageVariants
@@ -89,7 +95,9 @@ import com.example.caramelai.ui.components.Avatar
 import com.example.caramelai.ui.components.TypingDots
 import com.example.caramelai.ui.theme.LocalCaramelColors
 import java.text.DateFormat
+import java.util.Calendar
 import java.util.Date
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -110,12 +118,19 @@ fun ChatScreen(
     val useDarkPreset = conversation?.useDarkPreset == true
     val listState = rememberLazyListState()
     val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val colors = LocalCaramelColors.current
     var menuMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var pendingDeleteMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var pendingDeleteConversation by remember { mutableStateOf<ConversationEntity?>(null) }
+    var pendingRenameConversation by remember { mutableStateOf<ConversationEntity?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    var historyActionTarget by remember { mutableStateOf<ConversationEntity?>(null) }
     var showCharacterMenu by remember { mutableStateOf(false) }
     var showHistory by remember { mutableStateOf(false) }
     var showPersonaPicker by remember { mutableStateOf(false) }
+    var stickToBottom by remember { mutableStateOf(true) }
     val characterSheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val historySheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val personaSheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -123,19 +138,35 @@ fun ChatScreen(
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
     }
     val specsCopiedMessage = stringResource(R.string.chat_specs_copied)
+    val copiedMessage = stringResource(R.string.chat_copied)
 
-    // Animate only when a message is committed. During streaming the text changes
-    // every ~50 ms; animateScrollToItem started a fresh, uncancelled animation each
-    // frame, so use the instant scroll for that case.
+    val isAtBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf true
+            lastVisible >= info.totalItemsCount - 1
+        }
+    }
+
+    LaunchedEffect(isAtBottom) {
+        if (isAtBottom) stickToBottom = true
+    }
+
+    // Animate only when a message is committed and the user is following the bottom.
+    // During streaming the text changes every ~50 ms; use instant scroll for that case.
     LaunchedEffect(messages.size) {
+        if (!stickToBottom && !isAtBottom) return@LaunchedEffect
         val total = messages.size + if (uiState.isGenerating) 1 else 0
-        if (total > 0) listState.animateScrollToItem(total - 1)
+        if (total > 0) {
+            stickToBottom = true
+            listState.animateScrollToItem(total - 1)
+        }
     }
     LaunchedEffect(uiState.streamingText) {
-        if (uiState.streamingText.isNotEmpty()) {
-            val total = messages.size + 1
-            if (total > 0) listState.scrollToItem(total - 1)
-        }
+        if (uiState.streamingText.isEmpty()) return@LaunchedEffect
+        if (!stickToBottom && !isAtBottom) return@LaunchedEffect
+        val total = messages.size + 1
+        if (total > 0) listState.scrollToItem(total - 1)
     }
 
     LaunchedEffect(viewModel) {
@@ -219,84 +250,135 @@ fun ChatScreen(
             }
             val lastVisibleId = visibleMessages.lastOrNull()?.id
 
-            LazyColumn(
-                state = listState,
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(visibleMessages, key = { it.id }) { message ->
-                    // Decoding the variants JSON per row on every recomposition was
-                    // O(n) JSON parsing each frame while streaming.
-                    val variants = remember(
-                        message.id,
-                        message.variantsJson,
-                        message.activeVariantIndex,
-                    ) {
-                        MessageVariants.listOf(message)
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (visibleMessages.isEmpty() && !uiState.isGenerating) {
+                        item(key = "empty", contentType = "empty") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 48.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.chat_empty_hint,
+                                        character?.name
+                                            ?: stringResource(R.string.chat_character_fallback),
+                                    ),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.muted,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(horizontal = 24.dp),
+                                )
+                            }
+                        }
                     }
-                    val showVariantNav = !uiState.isGenerating &&
-                        message.id == lastVisibleId &&
-                        message.role == MessageRole.ASSISTANT &&
-                        variants.size > 1
-                    MessageRow(
-                        message = message,
-                        botAvatar = character?.avatarUri,
-                        userAvatar = activePersona?.avatarUri,
-                        onLongClick = { menuMessage = message },
-                        variantIndex = if (showVariantNav) {
-                            message.activeVariantIndex.coerceIn(0, variants.lastIndex)
-                        } else {
-                            null
-                        },
-                        variantCount = if (showVariantNav) variants.size else null,
-                        onPreviousVariant = {
-                            viewModel.selectPreviousVariant(message.id)
-                        },
-                        onNextVariant = {
-                            viewModel.selectNextVariant(message.id)
-                        },
-                    )
-                }
-                if (uiState.streamingText.isNotEmpty()) {
-                    item(key = "streaming") {
+                    items(
+                        visibleMessages,
+                        key = { it.id },
+                        contentType = { "message" },
+                    ) { message ->
+                        // Decoding the variants JSON per row on every recomposition was
+                        // O(n) JSON parsing each frame while streaming.
+                        val variants = remember(
+                            message.id,
+                            message.variantsJson,
+                            message.activeVariantIndex,
+                        ) {
+                            MessageVariants.listOf(message)
+                        }
+                        val showVariantNav = !uiState.isGenerating &&
+                            message.id == lastVisibleId &&
+                            message.role == MessageRole.ASSISTANT &&
+                            variants.size > 1
                         MessageRow(
-                            message = MessageEntity(
-                                id = "streaming",
-                                conversationId = "",
-                                role = MessageRole.ASSISTANT,
-                                content = uiState.streamingText,
-                            ),
+                            message = message,
                             botAvatar = character?.avatarUri,
                             userAvatar = activePersona?.avatarUri,
-                            onLongClick = {},
+                            onLongClick = { menuMessage = message },
+                            variantIndex = if (showVariantNav) {
+                                message.activeVariantIndex.coerceIn(0, variants.lastIndex)
+                            } else {
+                                null
+                            },
+                            variantCount = if (showVariantNav) variants.size else null,
+                            onPreviousVariant = {
+                                viewModel.selectPreviousVariant(message.id)
+                            },
+                            onNextVariant = {
+                                viewModel.selectNextVariant(message.id)
+                            },
                         )
                     }
-                } else if (uiState.isGenerating) {
-                    item(key = "typing") {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Bottom,
-                        ) {
-                            Avatar(
-                                uri = character?.avatarUri,
-                                contentDescription = null,
-                                size = 28.dp,
-                                rounded = false,
+                    if (uiState.streamingText.isNotEmpty()) {
+                        item(key = "streaming", contentType = "streaming") {
+                            MessageRow(
+                                message = MessageEntity(
+                                    id = "streaming",
+                                    conversationId = "",
+                                    role = MessageRole.ASSISTANT,
+                                    content = uiState.streamingText,
+                                ),
+                                botAvatar = character?.avatarUri,
+                                userAvatar = activePersona?.avatarUri,
+                                onLongClick = {},
                             )
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TypingDots()
-                                if (uiState.isSummarizing || isMemoryBusy) {
-                                    Text(
-                                        text = stringResource(R.string.chat_memory_updating),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                        }
+                    } else if (uiState.isGenerating) {
+                        item(key = "typing", contentType = "typing") {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                Avatar(
+                                    uri = character?.avatarUri,
+                                    contentDescription = null,
+                                    size = 28.dp,
+                                    rounded = false,
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TypingDots()
+                                    if (uiState.isSummarizing || isMemoryBusy) {
+                                        Text(
+                                            text = stringResource(R.string.chat_memory_updating),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                             }
                         }
+                    }
+                }
+
+                if (!isAtBottom) {
+                    SmallFloatingActionButton(
+                        onClick = {
+                            stickToBottom = true
+                            scope.launch {
+                                val total = listState.layoutInfo.totalItemsCount
+                                if (total > 0) listState.animateScrollToItem(total - 1)
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(16.dp),
+                        containerColor = colors.card,
+                    ) {
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = stringResource(R.string.cd_scroll_to_bottom),
+                        )
                     }
                 }
             }
@@ -359,7 +441,10 @@ fun ChatScreen(
                     }
                 } else {
                     val empty = uiState.draft.isBlank()
-                    IconButton(onClick = viewModel::sendOrContinue) {
+                    IconButton(onClick = {
+                        stickToBottom = true
+                        viewModel.sendOrContinue()
+                    }) {
                         Icon(
                             painter = painterResource(
                                 if (empty) R.drawable.ic_continue else R.drawable.ic_send,
@@ -431,34 +516,162 @@ fun ChatScreen(
                     Icon(Icons.Default.Add, contentDescription = null)
                     Text("  ${stringResource(R.string.chat_new_chat)}")
                 }
-                conversations.forEach { conversation ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.card)
-                            .combinedClickable(
-                                onClick = {
-                                    showHistory = false
-                                    viewModel.openConversation(conversation.id)
-                                },
-                                onLongClick = { viewModel.deleteConversation(conversation.id) },
-                            )
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(conversation.title, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                dateFormat.format(Date(conversation.updatedAt)),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.muted,
-                            )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(
+                        conversations,
+                        key = { it.id },
+                        contentType = { "conversation" },
+                    ) { conversation ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.card)
+                                .combinedClickable(
+                                    onClick = {
+                                        showHistory = false
+                                        viewModel.openConversation(conversation.id)
+                                    },
+                                    onLongClick = { historyActionTarget = conversation },
+                                )
+                                .padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(conversation.title, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    dateFormat.format(Date(conversation.updatedAt)),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.muted,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    historyActionTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { historyActionTarget = null },
+            title = { Text(target.title) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            renameDraft = target.title
+                            pendingRenameConversation = target
+                            historyActionTarget = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = null)
+                        Text("  ${stringResource(R.string.chat_rename)}")
+                    }
+                    TextButton(
+                        onClick = {
+                            pendingDeleteConversation = target
+                            historyActionTarget = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null)
+                        Text("  ${stringResource(R.string.action_delete)}")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { historyActionTarget = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    pendingDeleteMessage?.let { message ->
+        val laterCount = messages.indexOfFirst { it.id == message.id }
+            .takeIf { it >= 0 }
+            ?.let { messages.size - it - 1 }
+            ?: 0
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMessage = null },
+            title = { Text(stringResource(R.string.chat_delete_message_title)) },
+            text = {
+                Text(
+                    if (laterCount > 0) {
+                        stringResource(R.string.chat_delete_message_with_later, laterCount)
+                    } else {
+                        stringResource(R.string.chat_delete_message_body)
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteMessage(message.id)
+                    pendingDeleteMessage = null
+                }) { Text(stringResource(R.string.action_delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteMessage = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    pendingRenameConversation?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingRenameConversation = null },
+            title = { Text(stringResource(R.string.chat_rename_title)) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    label = { Text(stringResource(R.string.chat_rename_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.renameConversation(target.id, renameDraft)
+                        pendingRenameConversation = null
+                    },
+                    enabled = renameDraft.trim().isNotEmpty(),
+                ) { Text(stringResource(R.string.action_save)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRenameConversation = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    pendingDeleteConversation?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteConversation = null },
+            title = { Text(stringResource(R.string.chat_delete_confirm_title)) },
+            text = { Text(stringResource(R.string.chat_delete_confirm_body)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deleteConversation(target.id)
+                    pendingDeleteConversation = null
+                }) { Text(stringResource(R.string.action_delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteConversation = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
     }
 
     if (showPersonaPicker) {
@@ -508,9 +721,12 @@ fun ChatScreen(
                         context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("message", message.content))
                     menuMessage = null
+                    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+                        scope.launch { snackbar.showSnackbar(copiedMessage) }
+                    }
                 }) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null)
-                    Text("  Copy")
+                    Text("  ${stringResource(R.string.chat_copy)}")
                 }
                 TextButton(onClick = {
                     viewModel.beginEdit(message)
@@ -520,7 +736,7 @@ fun ChatScreen(
                     Text("  ${stringResource(R.string.action_edit)}")
                 }
                 TextButton(onClick = {
-                    viewModel.deleteMessage(message.id)
+                    pendingDeleteMessage = message
                     menuMessage = null
                 }) {
                     Icon(Icons.Default.Delete, contentDescription = null)
@@ -913,17 +1129,28 @@ private fun MessageRow(
                     modifier = Modifier.padding(end = 8.dp),
                 )
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.78f)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(if (isUser) colors.bubbleUser else colors.bubbleBot)
-                    .combinedClickable(onClick = {}, onLongClick = onLongClick)
-                    .padding(12.dp),
+            Column(
+                modifier = Modifier.fillMaxWidth(0.78f),
+                horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (isUser) colors.bubbleUser else colors.bubbleBot)
+                        .combinedClickable(onClick = {}, onLongClick = onLongClick)
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = formatted,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
                 Text(
-                    text = formatted,
-                    style = MaterialTheme.typography.bodyLarge,
+                    text = formatMessageTime(message.createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.muted,
+                    modifier = Modifier.padding(top = 4.dp, start = 4.dp, end = 4.dp),
                 )
             }
             if (isUser) {
@@ -985,5 +1212,18 @@ private fun MessageRow(
                 }
             }
         }
+    }
+}
+
+private fun formatMessageTime(epochMillis: Long): String {
+    val messageCal = Calendar.getInstance().apply { timeInMillis = epochMillis }
+    val today = Calendar.getInstance()
+    val sameDay = messageCal.get(Calendar.YEAR) == today.get(Calendar.YEAR) &&
+        messageCal.get(Calendar.DAY_OF_YEAR) == today.get(Calendar.DAY_OF_YEAR)
+    return if (sameDay) {
+        DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(epochMillis))
+    } else {
+        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+            .format(Date(epochMillis))
     }
 }
