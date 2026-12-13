@@ -31,14 +31,31 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * Summary LLM calls wait for [InferenceLane] idle and may be preempted by chat;
  * failed folds use a cooldown so the same range is not retried every turn.
+ * After [InferenceLane.MAX_PREEMPTIONS_PER_FOLD] preemptions the fold is parked
+ * until that conversation [register]s again, so a stale fold cannot fight
+ * another bot's chat for the server KV cache.
  */
-class SummaryCoordinator(
-    private val chatRepository: ChatRepository,
+class SummaryCoordinator internal constructor(
     private val promptBuilder: PromptBuilder,
     private val inferenceLane: InferenceLane = InferenceLane(),
     private val logger: AppLogger = AppLogger.noop(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val store: SummaryStore,
+    private val minIdleAfterPreemptMs: Long = InferenceLane.MIN_IDLE_BEFORE_SUMMARY_MS,
 ) {
+    constructor(
+        chatRepository: ChatRepository,
+        promptBuilder: PromptBuilder,
+        inferenceLane: InferenceLane = InferenceLane(),
+        logger: AppLogger = AppLogger.noop(),
+        scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    ) : this(
+        promptBuilder = promptBuilder,
+        inferenceLane = inferenceLane,
+        logger = logger,
+        scope = scope,
+        store = ChatSummaryStore(chatRepository),
+    )
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val _active = MutableStateFlow<Set<String>>(emptySet())
     val active: StateFlow<Set<String>> = _active.asStateFlow()
@@ -57,6 +74,12 @@ class SummaryCoordinator(
 
     /** After give-up, suppress re-queue of the same cut until cooldown expires. */
     private val cooldowns = ConcurrentHashMap<String, Cooldown>()
+
+    /**
+     * Folds that exceeded the preemption budget. Work stays in [queued] (shadow
+     * cut intact) but drain does not restart until [register] for this conversation.
+     */
+    private val parked = ConcurrentHashMap<String, Boolean>()
 
     private data class Cooldown(
         val cutId: String?,
@@ -84,7 +107,7 @@ class SummaryCoordinator(
         conversationId: String,
         history: List<MessageEntity>,
     ): String? {
-        val dbCut = chatRepository.getSummaryCut(conversationId)
+        val dbCut = store.getSummaryCut(conversationId)
         val shadow = shadowCuts[conversationId] ?: return dbCut
         return if (promptBuilder.isCutAhead(history, dbCut, shadow)) shadow else dbCut
     }
@@ -127,13 +150,35 @@ class SummaryCoordinator(
             )
             return
         }
-        enqueue(conversationId, settings, characterId, cutId, dropped)
+        parked.remove(conversationId)
+        enqueue(
+            conversationId,
+            settings,
+            characterId,
+            cutId,
+            dropped,
+            resetPreempts = true,
+        )
     }
 
-    /** Starts any fold work queued by [register]. */
+    /** Starts any fold work queued by [register]. No-op while the fold is parked. */
     fun startDraining(conversationId: String) {
+        if (parked[conversationId] == true) {
+            logger.d(
+                LogCategory.SUMMARY,
+                "drain.parked",
+                fields = mapOf("conv" to conversationId.take(8)),
+            )
+            return
+        }
         startDrainIfNeeded(conversationId)
     }
+
+    internal fun isParked(conversationId: String): Boolean = parked[conversationId] == true
+
+    internal fun hasQueuedWork(conversationId: String): Boolean = queued.containsKey(conversationId)
+
+    internal fun isDraining(conversationId: String): Boolean = draining.containsKey(conversationId)
 
     private fun isCoolingDown(conversationId: String, cutId: String?): Boolean {
         val cool = cooldowns[conversationId] ?: return false
@@ -155,6 +200,7 @@ class SummaryCoordinator(
         preemptions: Int = 0,
         chunkCache: Map<Int, String> = emptyMap(),
         chunkMaxChars: Int = SummaryChunker.DEFAULT_MAX_CHARS,
+        resetPreempts: Boolean = false,
     ) {
         queued.compute(conversationId) { _, existing ->
             if (existing == null) {
@@ -164,7 +210,7 @@ class SummaryCoordinator(
                     cutId = cutId,
                     dropped = dropped,
                     foldId = foldId,
-                    preemptions = preemptions,
+                    preemptions = if (resetPreempts) 0 else preemptions,
                     chunkCache = chunkCache,
                     chunkMaxChars = chunkMaxChars,
                 )
@@ -178,7 +224,11 @@ class SummaryCoordinator(
                     cutId = cutId ?: existing.cutId,
                     dropped = mergedById.values.toList(),
                     foldId = existing.foldId,
-                    preemptions = maxOf(existing.preemptions, preemptions),
+                    preemptions = if (resetPreempts) {
+                        0
+                    } else {
+                        maxOf(existing.preemptions, preemptions)
+                    },
                     chunkCache = existing.chunkCache + chunkCache,
                     chunkMaxChars = minOf(existing.chunkMaxChars, chunkMaxChars),
                 )
@@ -225,18 +275,6 @@ class SummaryCoordinator(
                             }
                             is FoldResult.Preempted -> {
                                 val nextPreempts = work.preemptions + 1
-                                if (nextPreempts > InferenceLane.MAX_PREEMPTIONS_PER_FOLD) {
-                                    logger.w(
-                                        LogCategory.SUMMARY,
-                                        "preempt.limit",
-                                        fields = linkedMapOf(
-                                            "foldId" to work.foldId,
-                                            "preempts" to nextPreempts,
-                                            "laneTotal" to inferenceLane.preemptTotal(),
-                                        ),
-                                    )
-                                    // Still requeue, but cool down longer so chat bursts settle.
-                                }
                                 enqueue(
                                     conversationId = conversationId,
                                     settings = work.settings,
@@ -248,7 +286,22 @@ class SummaryCoordinator(
                                     chunkCache = result.chunkCache.ifEmpty { work.chunkCache },
                                     chunkMaxChars = work.chunkMaxChars,
                                 )
-                                DrainOutcome.RetryPreempt(nextPreempts)
+                                if (nextPreempts > InferenceLane.MAX_PREEMPTIONS_PER_FOLD) {
+                                    parked[conversationId] = true
+                                    logger.w(
+                                        LogCategory.SUMMARY,
+                                        "park",
+                                        fields = linkedMapOf(
+                                            "conv" to conversationId.take(8),
+                                            "foldId" to work.foldId,
+                                            "preempts" to nextPreempts,
+                                            "laneTotal" to inferenceLane.preemptTotal(),
+                                        ),
+                                    )
+                                    DrainOutcome.Idle
+                                } else {
+                                    DrainOutcome.RetryPreempt(nextPreempts)
+                                }
                             }
                             is FoldResult.Failed -> {
                                 if (result.errorClass == LlmErrorClass.CONTEXT_EXCEEDED &&
@@ -317,23 +370,21 @@ class SummaryCoordinator(
                         }
                         is DrainOutcome.RetryPreempt -> {
                             attempt++
-                            // Exponential backoff keyed on preemption count so a busy
-                            // chat does not cancel the same fold every few seconds.
-                            val delayMs = (PREEMPT_BASE_DELAY_MS *
-                                (1L shl outcome.preemptions.coerceAtMost(4)))
-                                .coerceAtMost(PREEMPT_MAX_DELAY_MS)
+                            val idleMs = InferenceLane.idleBeforeSummaryMs(
+                                preemptions = outcome.preemptions,
+                                minIdleMs = minIdleAfterPreemptMs,
+                            )
                             logger.w(
                                 LogCategory.SUMMARY,
                                 "retry.preempt",
                                 fields = linkedMapOf(
                                     "attempt" to attempt,
                                     "preempts" to outcome.preemptions,
-                                    "delayMs" to delayMs,
+                                    "idleMs" to idleMs,
                                     "laneTotal" to inferenceLane.preemptTotal(),
                                 ),
                             )
-                            delay(delayMs)
-                            inferenceLane.awaitIdleFor(InferenceLane.MIN_IDLE_BEFORE_SUMMARY_MS)
+                            inferenceLane.awaitIdleFor(idleMs)
                         }
                         DrainOutcome.Retry -> {
                             attempt++
@@ -350,7 +401,7 @@ class SummaryCoordinator(
             } finally {
                 draining.remove(conversationId)
                 releaseIfIdle(conversationId)
-                if (queued.containsKey(conversationId)) {
+                if (parked[conversationId] != true && queued.containsKey(conversationId)) {
                     startDrainIfNeeded(conversationId)
                 }
             }
@@ -374,7 +425,8 @@ class SummaryCoordinator(
         if (queued.containsKey(conversationId) ||
             inFlight.containsKey(conversationId) ||
             draining.containsKey(conversationId) ||
-            shadowCuts.containsKey(conversationId)
+            shadowCuts.containsKey(conversationId) ||
+            parked[conversationId] == true
         ) {
             return
         }
@@ -411,8 +463,8 @@ class SummaryCoordinator(
 
     private suspend fun clearShadowIfCovered(conversationId: String) {
         val shadow = shadowCuts[conversationId] ?: return
-        val history = chatRepository.getMessagesSnapshot(conversationId)
-        val dbCut = chatRepository.getSummaryCut(conversationId)
+        val history = store.getMessagesSnapshot(conversationId)
+        val dbCut = store.getSummaryCut(conversationId)
         if (!promptBuilder.isCutAhead(history, dbCut, shadow)) {
             shadowCuts.remove(conversationId)
         }
@@ -422,8 +474,8 @@ class SummaryCoordinator(
         conversationId: String,
         work: QueuedFold,
     ): FoldResult {
-        val currentCut = chatRepository.getSummaryCut(conversationId)
-        val history = chatRepository.getMessagesSnapshot(conversationId)
+        val currentCut = store.getSummaryCut(conversationId)
+        val history = store.getMessagesSnapshot(conversationId)
         val pending = promptBuilder.pendingSummaryWork(
             history = history,
             currentCut = currentCut,
@@ -441,7 +493,7 @@ class SummaryCoordinator(
         val foldCut = pending.cutId ?: pending.dropped.lastOrNull()?.id
         _active.update { it + conversationId }
         try {
-            val outcome = chatRepository.applySummaryUpdate(
+            val outcome = store.applySummaryUpdate(
                 conversationId = conversationId,
                 settings = work.settings,
                 characterId = work.characterId,
@@ -467,9 +519,55 @@ class SummaryCoordinator(
     companion object {
         private const val MAX_RETRIES = 2
         private const val RETRY_BASE_DELAY_MS = 2_500L
-        private const val PREEMPT_BASE_DELAY_MS = 2_000L
-        private const val PREEMPT_MAX_DELAY_MS = 30_000L
         /** After give-up, do not re-register the same cut for this long. */
         private const val COOLDOWN_MS = 120_000L
     }
+}
+
+internal interface SummaryStore {
+    suspend fun getSummaryCut(conversationId: String): String?
+    suspend fun getMessagesSnapshot(conversationId: String): List<MessageEntity>
+    suspend fun applySummaryUpdate(
+        conversationId: String,
+        settings: AppSettings,
+        characterId: String,
+        newCutId: String?,
+        dropped: List<MessageEntity>,
+        foldId: String,
+        chunkCache: Map<Int, String>,
+        chunkMaxChars: Int,
+        inferenceLane: InferenceLane,
+    ): ChatRepository.SummaryOutcome
+}
+
+internal class ChatSummaryStore(
+    private val chatRepository: ChatRepository,
+) : SummaryStore {
+    override suspend fun getSummaryCut(conversationId: String): String? =
+        chatRepository.getSummaryCut(conversationId)
+
+    override suspend fun getMessagesSnapshot(conversationId: String): List<MessageEntity> =
+        chatRepository.getMessagesSnapshot(conversationId)
+
+    override suspend fun applySummaryUpdate(
+        conversationId: String,
+        settings: AppSettings,
+        characterId: String,
+        newCutId: String?,
+        dropped: List<MessageEntity>,
+        foldId: String,
+        chunkCache: Map<Int, String>,
+        chunkMaxChars: Int,
+        inferenceLane: InferenceLane,
+    ): ChatRepository.SummaryOutcome = chatRepository.applySummaryUpdate(
+        conversationId = conversationId,
+        settings = settings,
+        characterId = characterId,
+        newCutId = newCutId,
+        dropped = dropped,
+        foldId = foldId,
+        chunkCache = chunkCache,
+        chunkMaxChars = chunkMaxChars,
+        inferenceLane = inferenceLane,
+    )
 }

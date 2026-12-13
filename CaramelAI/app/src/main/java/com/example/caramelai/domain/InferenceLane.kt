@@ -164,5 +164,22 @@ class InferenceLane(
         const val MAX_PREEMPTIONS_PER_FOLD = 5
         /** Pause after chat ends before starting a summary so folds can finish. */
         const val MIN_IDLE_BEFORE_SUMMARY_MS = 1_500L
+        /** Cap for idle wait after repeated preemptions (must count after chat ends). */
+        const val MAX_IDLE_BEFORE_SUMMARY_MS = 60_000L
+
+        /**
+         * Idle required after chat before retrying a fold. Grows with [preemptions]
+         * (`minIdleMs * 2^preemptions`) so a busy chat does not cancel the same
+         * summary every 1.5s.
+         */
+        fun idleBeforeSummaryMs(
+            preemptions: Int,
+            minIdleMs: Long = MIN_IDLE_BEFORE_SUMMARY_MS,
+            maxIdleMs: Long = MAX_IDLE_BEFORE_SUMMARY_MS,
+        ): Long {
+            if (minIdleMs <= 0L) return 0L
+            val shift = preemptions.coerceIn(0, 20)
+            return minOf(minIdleMs * (1L shl shift), maxIdleMs)
+        }
     }
 }

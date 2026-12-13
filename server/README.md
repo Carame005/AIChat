@@ -39,6 +39,10 @@ On hybrid offload (e.g. RTX 3050 4 GB + 12B Q4), prompt eval dominates once the 
 
 If `tg` (tokens/s) collapses at 5–7k context and the server log shows Flash Attention disabled (layer 0 on CPU), try `set KV_QUANT=` (f16 KV, more VRAM) and re-run `bench-replay.ps1`. Raise `LOG_VERBOSITY` to `3` if prompt eval timings are missing from `logs\llama-server.log`.
 
+### GPU layers after a reload (`-fit` / `NGL=auto`)
+
+On a 4 GB card, `-ngl auto` + `-fit` pick how many layers stay on GPU from **free VRAM at load time**. After a pause, a model switch, or other apps using the GPU, a reload can land fewer layers on CUDA and `pp`/`tg` drop even on short prompts. Check `logs\llama-server-console.log` (and `nvidia-smi`) after the next load: GPU-layer count should match a healthy start. Close NVIDIA Share overlay, Oculus/`OVRServer`, Android emulators, and other CUDA apps before starting the server.
+
 | | **Q4_K_M** (~7.5 GB) | **Q5_K_M** (~8.7 GB) | **Reforged Q5_K_M** (~8.7 GB) |
 |---|---|---|---|
 | Minimum usable VRAM | ~6 GB (partial offload) | ~10 GB (partial offload) | ~10 GB (partial offload) |
@@ -76,7 +80,7 @@ Listen: `0.0.0.0:8081`
 Parallel: `-np 2 --kv-unified` (~0.6–1 GB extra VRAM vs `-np 1 -c 8192` on Q4)  
 KV cache: quantized **q8_0** for K and V (`--cache-type-k q8_0 --cache-type-v q8_0 -fa on`), ~0.5–0.8 GB less VRAM. Set `KV_QUANT=` (empty) in `start-server.bat` to disable.
 
-Logs: `logs\preflight.log`, `logs\llama-server.log` (`LOG_VERBOSITY=2` includes prompt eval timings when the binary writes them to `--log-file`).
+Logs: `logs\preflight.log`, `logs\llama-server.log` (`--log-file`; `LOG_VERBOSITY=2` includes prompt eval timings when the binary writes them), and `logs\llama-server-console.log` (stdout/stderr of the process — needed in router mode when `--log-file` stays empty). Previous runs rotate to `llama-server-YYYYMMDD-HHMMSS.log` / `llama-server-console-YYYYMMDD-HHMMSS.log`.
 
 **Android app logs (auto):** `start-server.bat` also launches `caramel-log-receiver.py` on port **8082** (needs Python 3). The app tails `caramel.log` every ~15s and POSTs to `/v1/client-logs` with the same API key. Files land in `logs\android\{deviceId}.log` (one file per phone).
 

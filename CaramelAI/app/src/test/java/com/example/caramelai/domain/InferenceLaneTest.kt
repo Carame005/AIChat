@@ -129,6 +129,15 @@ class InferenceLaneTest {
     }
 
     @Test
+    fun idleBeforeSummaryGrowsWithPreemptionsAndCaps() {
+        assertEquals(1_500L, InferenceLane.idleBeforeSummaryMs(0))
+        assertEquals(3_000L, InferenceLane.idleBeforeSummaryMs(1))
+        assertEquals(48_000L, InferenceLane.idleBeforeSummaryMs(5))
+        assertEquals(InferenceLane.MAX_IDLE_BEFORE_SUMMARY_MS, InferenceLane.idleBeforeSummaryMs(10))
+        assertEquals(0L, InferenceLane.idleBeforeSummaryMs(3, minIdleMs = 0L))
+    }
+
+    @Test
     fun preemptIncrementsCounter() = runBlocking {
         val lane = InferenceLane()
         val before = lane.preemptTotal()

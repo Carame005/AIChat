@@ -12,7 +12,7 @@ REM      Driver CUDA 13.x - use win-cuda-13.5 + matching cudart
 REM      Mixing CUDA 13 binaries with a CUDA 12-only driver = CPU-only.
 REM   3. Allow inbound TCP 8081 on the Private firewall profile only
 
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
 set "LLAMA_SERVER=%~dp0llama-server.exe"
@@ -61,6 +61,7 @@ if not defined BATCH set "BATCH=2048"
 
 set "LOG_DIR=%~dp0logs"
 set "LOG_FILE=%LOG_DIR%\llama-server.log"
+set "CONSOLE_LOG=%LOG_DIR%\llama-server-console.log"
 set "ANDROID_LOG_DIR=%LOG_DIR%\android"
 set "LOG_RECEIVER_PORT=8082"
 set "DIAG_FILE=%LOG_DIR%\preflight.log"
@@ -171,17 +172,22 @@ echo KV: %KV_DESC%
 echo API key: %API_KEY%
 echo Chat template: per-GGUF via --jinja (Mistral Instruct for Chaos, ChatML for Reforged)
 echo Logging to: %LOG_FILE%  verbosity %LOG_VERBOSITY%
+echo Console capture: %CONSOLE_LOG%
 echo Android app logs: %ANDROID_LOG_DIR%  ^(receiver :%LOG_RECEIVER_PORT%^)
 echo Preflight: %DIAG_FILE%
 echo.
 echo Models load when the app sends the first chat for that model id.
 echo Tip: while running, check VRAM with nvidia-smi
 echo Tip: slow late-chat turns - compare prompt eval early vs late; try PROFILE=3050 or KV_QUANT=
+echo NOTE: llama-server stdout/stderr go to %CONSOLE_LOG% ^(this window stays quiet until exit^).
 echo.
 
+for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "STAMP=%%i"
 if exist "%LOG_FILE%" (
-    for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "STAMP=%%i"
-    move /y "%LOG_FILE%" "%LOG_DIR%\llama-server-%STAMP%.log" >nul 2>nul
+    move /y "%LOG_FILE%" "%LOG_DIR%\llama-server-!STAMP!.log" >nul 2>nul
+)
+if exist "%CONSOLE_LOG%" (
+    move /y "%CONSOLE_LOG%" "%LOG_DIR%\llama-server-console-!STAMP!.log" >nul 2>nul
 )
 
 REM Free the port if a previous instance is stuck
@@ -211,15 +217,20 @@ REM No -m: router mode. Autoload on request (needed or chat returns "model is no
   --log-file "%LOG_FILE%" ^
   --log-verbosity %LOG_VERBOSITY% ^
   --log-prefix ^
-  --log-timestamps
+  --log-timestamps > "%CONSOLE_LOG%" 2>&1
 
 set "EXITCODE=%ERRORLEVEL%"
 echo.
 echo llama-server exited with code %EXITCODE%
 echo Last log: %LOG_FILE%
+echo Console log: %CONSOLE_LOG%
 if exist "%LOG_FILE%" (
-    echo ---- last log lines ----
+    echo ---- last --log-file lines ----
     powershell -NoProfile -Command "Get-Content -LiteralPath '%LOG_FILE%' -Tail 40 -ErrorAction SilentlyContinue"
+)
+if exist "%CONSOLE_LOG%" (
+    echo ---- last console log lines ----
+    powershell -NoProfile -Command "Get-Content -LiteralPath '%CONSOLE_LOG%' -Tail 40 -ErrorAction SilentlyContinue"
 )
 echo.
 pause
