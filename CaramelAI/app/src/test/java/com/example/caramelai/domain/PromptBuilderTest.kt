@@ -1254,4 +1254,100 @@ class PromptBuilderTest {
             builder.buildPacingAnchor("Ganyu", "Carlos").isBlank(),
         )
     }
+
+    @Test
+    fun hardOverflowEvictsBlockNotSingleMessage() {
+        val history = (1..40).map { index ->
+            MessageEntity(
+                id = "m$index",
+                conversationId = "c",
+                role = if (index % 2 == 1) MessageRole.USER else MessageRole.ASSISTANT,
+                content = "word ".repeat(40),
+            )
+        }
+        val selection = builder.selectHistoryWithinBudget(
+            history = history,
+            characterName = "Ganyu",
+            userName = "Carlos",
+            budget = 2_500,
+            softTargetRatio = 1.0f,
+        )
+        assertTrue(selection.dropped.isNotEmpty())
+        // Block eviction should drop more than a single turn once overflow starts.
+        assertTrue(selection.dropped.size >= 4)
+        assertNotNull(selection.newCutMessageId)
+        assertEquals(selection.dropped.last().id, selection.newCutMessageId)
+    }
+
+    @Test
+    fun keptPrefixStableAcrossOneExtraTurnUntilNextBlockEviction() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        fun history(n: Int) = (1..n).map { index ->
+            MessageEntity(
+                id = "m$index",
+                conversationId = "c",
+                role = if (index % 2 == 1) MessageRole.USER else MessageRole.ASSISTANT,
+                content = "Message number $index with enough padding for token estimates here.",
+            )
+        }
+        // Force a first hard overflow / block eviction.
+        val first = builder.buildDetailed(
+            character = character,
+            history = history(36),
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 1_800,
+            maxTokens = 128,
+            softTargetRatio = 1.0f,
+        )
+        assertNotNull(first.firstKeptMessageId)
+        assertTrue(first.droppedForSummary.isNotEmpty())
+        val cut = first.newSummaryUpToMessageId
+        assertNotNull(cut)
+
+        // Next turn after the cut: same firstKept while the live window still fits.
+        val second = builder.buildDetailed(
+            character = character,
+            history = history(38),
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 1_800,
+            maxTokens = 128,
+            summaryUpToMessageId = cut,
+            summary = "Earlier events were folded.",
+            softTargetRatio = 1.0f,
+        )
+        assertEquals(first.firstKeptMessageId, second.firstKeptMessageId)
+        assertEquals(null, second.newSummaryUpToMessageId)
+        // Memory sits right after system for KV-stable prefix between folds.
+        val memoryIdx = second.messages.indexOfFirst {
+            it.content.contains(PromptBuilder.MEMORY_BLOCK_HEADER)
+        }
+        assertEquals(1, memoryIdx)
+    }
+
+    @Test
+    fun memorySitsImmediatelyAfterSystem() {
+        val character = CharacterEntity(id = "1", name = "Ganyu")
+        val history = listOf(
+            MessageEntity("1", "c", MessageRole.USER, "Hi there"),
+            MessageEntity("2", "c", MessageRole.ASSISTANT, "Hello."),
+        )
+        val built = builder.buildDetailed(
+            character = character,
+            history = history,
+            persona = null,
+            fallbackUserName = "Carlos",
+            contextSize = 8192,
+            maxTokens = 256,
+            summary = "They already knew each other.",
+            softTargetRatio = 1.0f,
+        )
+        assertEquals(MessageRole.SYSTEM, built.messages.first().role)
+        assertTrue(built.messages[1].content.contains(PromptBuilder.MEMORY_BLOCK_HEADER))
+        assertTrue(built.messages[1].content.contains("They already knew each other."))
+        // Latest user content stays near the end (not buried under memory).
+        val lastUser = built.messages.last { it.role == MessageRole.USER }
+        assertTrue(lastUser.content.contains("Hi there") || lastUser.content.contains("Notes for"))
+    }
 }

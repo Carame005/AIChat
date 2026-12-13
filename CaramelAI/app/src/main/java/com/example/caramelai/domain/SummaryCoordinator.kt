@@ -232,8 +232,10 @@ class SummaryCoordinator(
                                         fields = linkedMapOf(
                                             "foldId" to work.foldId,
                                             "preempts" to nextPreempts,
+                                            "laneTotal" to inferenceLane.preemptTotal(),
                                         ),
                                     )
+                                    // Still requeue, but cool down longer so chat bursts settle.
                                 }
                                 enqueue(
                                     conversationId = conversationId,
@@ -246,7 +248,7 @@ class SummaryCoordinator(
                                     chunkCache = result.chunkCache.ifEmpty { work.chunkCache },
                                     chunkMaxChars = work.chunkMaxChars,
                                 )
-                                DrainOutcome.Retry
+                                DrainOutcome.RetryPreempt(nextPreempts)
                             }
                             is FoldResult.Failed -> {
                                 if (result.errorClass == LlmErrorClass.CONTEXT_EXCEEDED &&
@@ -313,6 +315,26 @@ class SummaryCoordinator(
                         DrainOutcome.Continue -> {
                             attempt = 0
                         }
+                        is DrainOutcome.RetryPreempt -> {
+                            attempt++
+                            // Exponential backoff keyed on preemption count so a busy
+                            // chat does not cancel the same fold every few seconds.
+                            val delayMs = (PREEMPT_BASE_DELAY_MS *
+                                (1L shl outcome.preemptions.coerceAtMost(4)))
+                                .coerceAtMost(PREEMPT_MAX_DELAY_MS)
+                            logger.w(
+                                LogCategory.SUMMARY,
+                                "retry.preempt",
+                                fields = linkedMapOf(
+                                    "attempt" to attempt,
+                                    "preempts" to outcome.preemptions,
+                                    "delayMs" to delayMs,
+                                    "laneTotal" to inferenceLane.preemptTotal(),
+                                ),
+                            )
+                            delay(delayMs)
+                            inferenceLane.awaitIdleFor(InferenceLane.MIN_IDLE_BEFORE_SUMMARY_MS)
+                        }
                         DrainOutcome.Retry -> {
                             attempt++
                             val delayMs = RETRY_BASE_DELAY_MS * attempt
@@ -371,7 +393,12 @@ class SummaryCoordinator(
         locks.remove(conversationId)
     }
 
-    private enum class DrainOutcome { Idle, Continue, Retry }
+    private sealed class DrainOutcome {
+        data object Idle : DrainOutcome()
+        data object Continue : DrainOutcome()
+        data object Retry : DrainOutcome()
+        data class RetryPreempt(val preemptions: Int) : DrainOutcome()
+    }
 
     private sealed class FoldResult {
         data object Ok : FoldResult()
@@ -440,6 +467,8 @@ class SummaryCoordinator(
     companion object {
         private const val MAX_RETRIES = 2
         private const val RETRY_BASE_DELAY_MS = 2_500L
+        private const val PREEMPT_BASE_DELAY_MS = 2_000L
+        private const val PREEMPT_MAX_DELAY_MS = 30_000L
         /** After give-up, do not re-register the same cut for this long. */
         private const val COOLDOWN_MS = 120_000L
     }

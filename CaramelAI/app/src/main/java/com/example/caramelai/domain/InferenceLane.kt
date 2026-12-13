@@ -2,6 +2,7 @@ package com.example.caramelai.domain
 
 import com.example.caramelai.core.logging.AppLogger
 import com.example.caramelai.core.logging.LogCategory
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -10,6 +11,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -24,6 +26,9 @@ class InferenceLane(
     private val chatHolders = AtomicInteger(0)
     private val _chatActive = MutableStateFlow(false)
     val chatActive: StateFlow<Boolean> = _chatActive.asStateFlow()
+    /** Elapsed realtime when the last chat holder released (0 = never). */
+    private val lastChatEndedAt = AtomicLong(0L)
+    private val preemptCount = AtomicInteger(0)
 
     private val summaryMutex = Mutex()
     private val activeSummary = AtomicReference<ActiveSummary?>(null)
@@ -58,6 +63,7 @@ class InferenceLane(
         if (n == 0) {
             chatHolders.set(0)
             _chatActive.value = false
+            lastChatEndedAt.set(System.currentTimeMillis())
         } else {
             _chatActive.value = true
         }
@@ -70,9 +76,32 @@ class InferenceLane(
 
     val isChatActive: Boolean get() = chatHolders.get() > 0
 
+    /** Total summary preemptions since process start (diagnostics). */
+    fun preemptTotal(): Int = preemptCount.get()
+
     suspend fun awaitIdle() {
         if (!isChatActive) return
         chatActive.first { !it }
+    }
+
+    /**
+     * Waits until chat has been idle for at least [minIdleMs] so a summary fold
+     * can finish between rapid user turns instead of being cancelled in a loop.
+     */
+    suspend fun awaitIdleFor(minIdleMs: Long) {
+        while (true) {
+            awaitIdle()
+            if (minIdleMs <= 0L) return
+            val endedAt = lastChatEndedAt.get()
+            val waited = if (endedAt <= 0L) minIdleMs else System.currentTimeMillis() - endedAt
+            val remaining = minIdleMs - waited
+            if (remaining <= 0L) {
+                if (!isChatActive) return
+                continue
+            }
+            delay(remaining)
+            if (!isChatActive) return
+        }
     }
 
     /**
@@ -83,9 +112,9 @@ class InferenceLane(
         foldId: String,
         block: suspend (preempted: AtomicBoolean, registerHttpCancel: (() -> Unit) -> Unit) -> T,
     ): T {
-        awaitIdle()
+        awaitIdleFor(MIN_IDLE_BEFORE_SUMMARY_MS)
         return summaryMutex.withLock {
-            awaitIdle()
+            awaitIdleFor(MIN_IDLE_BEFORE_SUMMARY_MS)
             val active = ActiveSummary()
             activeSummary.set(active)
             logger.d(
@@ -121,12 +150,19 @@ class InferenceLane(
     private fun preemptSummary(): Boolean {
         val active = activeSummary.getAndSet(null) ?: return false
         active.cancel()
-        logger.i(LogCategory.SUMMARY, "lane.preempt", fields = emptyMap())
+        val n = preemptCount.incrementAndGet()
+        logger.i(
+            LogCategory.SUMMARY,
+            "lane.preempt",
+            fields = linkedMapOf("total" to n),
+        )
         return true
     }
 
     companion object {
         const val PREEMPTED_MESSAGE = "summary-preempted-by-chat"
-        const val MAX_PREEMPTIONS_PER_FOLD = 3
+        const val MAX_PREEMPTIONS_PER_FOLD = 5
+        /** Pause after chat ends before starting a summary so folds can finish. */
+        const val MIN_IDLE_BEFORE_SUMMARY_MS = 1_500L
     }
 }

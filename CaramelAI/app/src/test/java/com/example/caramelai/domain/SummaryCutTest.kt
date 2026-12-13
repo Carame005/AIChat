@@ -286,14 +286,15 @@ class SummaryCutTest {
         // Static system prompt: memory must not be embedded here (KV cache reuse).
         assertFalse(system.contains("They already knew each other."))
         assertFalse(system.contains("Story so far:"))
-        // Memory arrives as its own turn, after the history.
+        // Memory arrives as its own turn immediately after system (stable KV prefix).
         val memoryIndex = built.messages.indexOfFirst {
             it.role != MessageRole.SYSTEM && it.content.contains(PromptBuilder.MEMORY_BLOCK_HEADER)
         }
         assertTrue(memoryIndex > 0)
         assertTrue(built.messages[memoryIndex].content.contains("They already knew each other."))
         val lastHistoryIndex = built.messages.indexOfLast { it.content.contains("Walk with me.") }
-        assertTrue(memoryIndex >= lastHistoryIndex)
+        assertTrue(memoryIndex < lastHistoryIndex)
+        assertEquals(1, memoryIndex)
     }
 
     @Test

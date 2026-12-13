@@ -36,18 +36,35 @@ REM Two slots: chat (id_slot 0) and summary (id_slot 1); --kv-unified shares the
 set "NP=2"
 REM KV cache quantization (q8_0): ~0.5-0.8 GB less VRAM with near-zero quality loss.
 REM Requires flash attention (added below). Set empty - set "KV_QUANT=" - to disable.
+REM On 3050 4GB hybrid (many layers on CPU) FA over K/V rows may disable itself; if
+REM tg drops badly at 5-7k ctx, try KV_QUANT= empty (f16 KV) and re-bench.
 set "KV_QUANT=q8_0"
 REM Keep less free VRAM margin so more layers land on GPU (default fit-target is 1024 MiB)
 set "FIT_TARGET=128"
 REM Only one quant loaded at a time; switching from the app unloads the other
 set "MODELS_MAX=1"
 set "API_KEY=caramel-local-key"
+REM Optional low-VRAM profile: set PROFILE=3050 before launching to shrink ctx and prefer Q4.
+REM   App should also use contextSize ~6144 + Chaos Q4 for matching budget.
+if /I "%PROFILE%"=="3050" (
+    set "CTX=8192"
+    set "FIT_TARGET=64"
+    if not defined UBATCH set "UBATCH=512"
+    if not defined BATCH set "BATCH=1024"
+    echo PROFILE=3050: CTX=%CTX% FIT_TARGET=%FIT_TARGET%
+    echo Tip: in the app use Chaos Q4 and contextSize 6144.
+)
+REM Prefill batch sizes: larger ubatch helps prompt eval on partial GPU offload.
+REM Override with set UBATCH=512 / BATCH=1024 if VRAM OOMs on load.
+if not defined UBATCH set "UBATCH=1024"
+if not defined BATCH set "BATCH=2048"
 
 set "LOG_DIR=%~dp0logs"
 set "LOG_FILE=%LOG_DIR%\llama-server.log"
 set "DIAG_FILE=%LOG_DIR%\preflight.log"
 REM 0 = quiet-ish; 1 = device/fit/offload; 2 = also logs prompt eval timings
 REM (use 2 to diagnose slow turns: compare "prompt eval time" early vs late in a chat)
+REM If the binary only writes W/E to --log-file, raise to 3 temporarily for pp/tg lines.
 set "LOG_VERBOSITY=2"
 
 if not exist "%LLAMA_SERVER%" (
@@ -126,6 +143,7 @@ if exist "%MODEL_Q4%" echo   - Chaos-Unknown-12b.Q4_K_M.gguf
 if exist "%MODEL_Q5%" echo   - Chaos-Unknown-12b.Q5_K_M.gguf
 if exist "%MODEL_REFORGED_Q5%" echo   - Reforged-Memories-12B.Q5_K_M.gguf
 echo Context: %CTX%  GPU layers: %NGL%  parallel: %NP%  fit-target: %FIT_TARGET% MiB  models-max: %MODELS_MAX%
+echo Batch: -b %BATCH%  -ub %UBATCH%
 set "KV_DESC=unified pool (--kv-unified). Extra VRAM vs -np 1 / -c 8192: roughly 0.6-1 GB on Q4."
 if defined KV_QUANT set "KV_DESC=unified pool --kv-unified plus %KV_QUANT% cache K/V with flash-attn"
 echo KV: %KV_DESC%
@@ -136,6 +154,7 @@ echo Preflight: %DIAG_FILE%
 echo.
 echo Models load when the app sends the first chat for that model id.
 echo Tip: while running, check VRAM with nvidia-smi
+echo Tip: slow late-chat turns - compare prompt eval early vs late; try PROFILE=3050 or KV_QUANT=
 echo.
 
 if exist "%LOG_FILE%" (
@@ -160,6 +179,8 @@ REM No -m: router mode. Autoload on request (needed or chat returns "model is no
   -np %NP% ^
   --kv-unified ^
   %KV_ARGS% ^
+  -b %BATCH% ^
+  -ub %UBATCH% ^
   -fit on ^
   -fitt %FIT_TARGET% ^
   --jinja ^

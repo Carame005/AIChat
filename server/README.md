@@ -23,11 +23,21 @@ Do **not** change production defaults until `bench-replay.ps1` + `bench-monitor.
 
 | Label | Flags | Intent |
 |-------|--------|--------|
-| **A (default)** | `-c 12288 -np 2 --kv-unified` | Chat slot 0 + summary slot 1, shared KV pool |
+| **A (default)** | `-c 12288 -np 2 --kv-unified -b 2048 -ub 1024` | Chat slot 0 + summary slot 1, shared KV pool |
 | **B** | `-c 10240 -np 1` (no unified) | Serialize on one slot; app must omit `id_slot=1` or map summary to 0 |
 | **C** | `-c 16384 -np 2` (no unified) | ~8192 tokens per slot, isolated KV; more VRAM |
+| **3050** | `set PROFILE=3050` then start (`-c 8192`, smaller batches) | Laptop 4 GB VRAM; pair with app contextSize **6144** + Chaos **Q4** |
 
 Helpers: `bench-monitor.ps1` (CSV health/slots/VRAM), `bench-replay.ps1` (synthetic chat+summary).
+
+### Slow late-chat turns (KV / prefill)
+
+On hybrid offload (e.g. RTX 3050 4 GB + 12B Q4), prompt eval dominates once the live window is full. The app keeps a **stable history prefix** (block eviction + memory right after system) so `cache_prompt` can reuse KV between turns. Confirm with app logs:
+
+- `prompt.build` → `prefixStable=true`, `firstKeptId` unchanged across turns
+- `sse.done` → `cacheHit` near 1.0 and low `freshN` on incremental turns; a fold/block drop resets the cache once
+
+If `tg` (tokens/s) collapses at 5–7k context and the server log shows Flash Attention disabled (layer 0 on CPU), try `set KV_QUANT=` (f16 KV, more VRAM) and re-run `bench-replay.ps1`. Raise `LOG_VERBOSITY` to `3` if prompt eval timings are missing from `logs\llama-server.log`.
 
 | | **Q4_K_M** (~7.5 GB) | **Q5_K_M** (~8.7 GB) | **Reforged Q5_K_M** (~8.7 GB) |
 |---|---|---|---|

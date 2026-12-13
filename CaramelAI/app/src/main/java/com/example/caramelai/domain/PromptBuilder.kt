@@ -14,6 +14,8 @@ data class PromptBuildResult(
     val droppedForSummary: List<MessageEntity> = emptyList(),
     /** True when the live recent window did not fit and was truncated for this prompt. */
     val recentTruncated: Boolean = false,
+    /** Oldest kept history message id (null when history empty); used for KV prefix stability logs. */
+    val firstKeptMessageId: String? = null,
 )
 
 class PromptBuilder {
@@ -209,8 +211,9 @@ class PromptBuilder {
         // If history ends on assistant, notes must trail so the prompt still ends on user.
         val insertBeforeUser = lastUserIndex >= 0 &&
             visibleHistory.lastOrNull()?.role == MessageRole.USER
-        // Memory sits immediately before the standing notes: after all history so
-        // the KV prefix above stays reusable, but still inside the live window's tail.
+        // Memory sits right after system (prepended below) so between folds the
+        // system+memory prefix stays byte-stable and KV-cacheable. Only standing
+        // notes / depth-1 / action cues stay in the live tail.
         val memoryDto = memoryBlock?.let {
             ChatMessageDto(
                 role = MessageRole.USER,
@@ -219,16 +222,11 @@ class PromptBuilder {
         }
         if (insertBeforeUser) {
             var insertAt = lastUserIndex
-            if (memoryDto != null) {
-                chatMessages.add(insertAt, memoryDto)
-                insertAt++
-            }
             chatMessages.add(insertAt, standingDto)
             insertAt++
             // Depth-1: immediately before the final user message.
             chatMessages.add(insertAt, depth1Dto)
         } else {
-            if (memoryDto != null) chatMessages += memoryDto
             chatMessages += standingDto
             // Continue / assistant-ended: after standing notes, before action cues.
             chatMessages += depth1Dto
@@ -247,14 +245,19 @@ class PromptBuilder {
 
         val hasPriorContext = summary.isNotBlank() || !summaryUpToMessageId.isNullOrBlank()
         val systemMessage = ChatMessageDto(role = MessageRole.SYSTEM, content = system)
+        val afterSystem = buildList {
+            if (memoryDto != null) add(memoryDto)
+            addAll(chatMessages)
+        }
         return PromptBuildResult(
             messages = listOf(systemMessage) + normalizeAlternatingRoles(
-                chatMessages,
+                afterSystem,
                 hasPriorContext = hasPriorContext,
             ),
             newSummaryUpToMessageId = selection.newCutMessageId,
             droppedForSummary = selection.dropped,
             recentTruncated = selection.recentTruncated,
+            firstKeptMessageId = selection.kept.firstOrNull()?.id,
         )
     }
 
@@ -371,10 +374,12 @@ class PromptBuilder {
      * Fills from newest to oldest. A recent window is never soft-trimmed so the
      * live thread stays in the prompt.
      *
-     * Permanent [HistorySelection.dropped] / cut only reflect **hard** overflow
-     * (what does not fit at ratio 1.0). [softTargetRatio] below 1.0 may omit extra
-     * older turns from [HistorySelection.kept] for KV headroom without advancing
-     * the summary cut.
+     * Permanent [HistorySelection.dropped] / cut only reflect **hard** overflow.
+     * On hard overflow the older region is shrunk in one **block** down to
+     * [HISTORY_SOFT_TARGET_RATIO] (hysteresis) so the next turns grow into
+     * headroom instead of sliding 1–2 messages each request (KV thrash).
+     * [softTargetRatio] below 1.0 may omit extra older turns from
+     * [HistorySelection.kept] without advancing the summary cut.
      */
     fun selectHistoryWithinBudget(
         history: List<MessageEntity>,
@@ -438,6 +443,18 @@ class PromptBuilder {
             }
             olderKept.add(0, message)
             olderUsed += cost
+        }
+
+        // Hard-overflow hysteresis: once we must drop, shrink olderKept down to the
+        // soft target in one block so the next many turns grow into headroom instead
+        // of sliding 1–2 messages each request (full KV re-prefill every turn).
+        if (overflowed) {
+            val blockTarget = (olderBudget * HISTORY_SOFT_TARGET_RATIO).toInt().coerceAtLeast(0)
+            while (olderKept.isNotEmpty() && olderUsed > blockTarget) {
+                val removed = olderKept.removeAt(0)
+                val speaker = if (removed.role == MessageRole.USER) userName else characterName
+                olderUsed -= messageTokenCost(removed.content, speaker)
+            }
         }
 
         val hardKeptIds = (olderKept + recent).map { it.id }.toSet()
@@ -1240,9 +1257,9 @@ class PromptBuilder {
     }
 
     /**
-     * Rolling memory as its own prompt turn. Kept out of the system message so the
-     * long prefix (system + history) survives KV cache reuse between turns; only
-     * this block is rewritten when a fold lands.
+     * Rolling memory as its own prompt turn. Kept out of the system message and
+     * placed immediately after it so system+memory stays a stable KV prefix between
+     * folds; only this block is rewritten when a fold lands.
      */
     fun buildMemoryBlock(summary: String, pinnedMemory: String): String? {
         val cleanSummary = SummaryText.stripDialogueLines(
@@ -1310,11 +1327,12 @@ class PromptBuilder {
         /**
          * Do not advance the summary cut / run a fold LLM until at least this many
          * messages (or [MIN_FOLD_TOKENS]) sit past the recent window.
+         * Tuned to match hard-overflow block eviction (~35% of older budget).
          */
-        const val MIN_FOLD_MESSAGES = 10
-        const val MIN_FOLD_TOKENS = 2000
+        const val MIN_FOLD_MESSAGES = 4
+        const val MIN_FOLD_TOKENS = 800
         /** After a cut exists, wait until the live thread is this long before refolding. */
-        const val MIN_MESSAGES_AFTER_CUT_BEFORE_REFOLD = 16
+        const val MIN_MESSAGES_AFTER_CUT_BEFORE_REFOLD = 12
 
         const val SHORT_REPLY_MAX_CHARS = 48
         const val SHORT_REPLY_MAX_WORDS = 6

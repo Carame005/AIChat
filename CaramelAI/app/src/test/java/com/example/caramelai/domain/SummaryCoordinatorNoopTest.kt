@@ -146,27 +146,28 @@ class SummaryCoordinatorNoopTest {
             )
         }
         val dropped = history.take(10)
-        // Cut at 12 → only 12 live messages; need 16 before another fold.
+        // Cut at 14 → only 10 live messages; need 12 before another fold.
         assertFalse(
             builder.shouldAdvanceSummaryCut(
                 history = history,
-                currentCut = "12",
+                currentCut = "14",
                 dropped = dropped,
                 userName = "User",
                 characterName = "Char",
             ),
         )
-        val longer = history + (25..32).map { index ->
+        val longer = history + (25..28).map { index ->
             msg(
                 id = "$index",
                 role = if (index % 2 == 1) MessageRole.USER else MessageRole.ASSISTANT,
                 content = "word ".repeat(40),
             )
         }
+        // Cut at 14 with 28 total → 14 live (>= 12).
         assertTrue(
             builder.shouldAdvanceSummaryCut(
                 history = longer,
-                currentCut = "12",
+                currentCut = "14",
                 dropped = dropped,
                 userName = "User",
                 characterName = "Char",

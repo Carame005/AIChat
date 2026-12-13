@@ -13,16 +13,30 @@ data class LlmUsageStats(
     val predictedMs: Double? = null,
     val cacheTokens: Int? = null,
 ) {
-    fun toLogFields(prefix: String = ""): Map<String, Any?> = linkedMapOf(
-        "${prefix}promptN" to promptTokens,
-        "${prefix}completionN" to completionTokens,
-        "${prefix}totalN" to totalTokens,
-        "${prefix}pp" to promptPerSecond?.let { "%.1f".format(it) },
-        "${prefix}tg" to predictedPerSecond?.let { "%.1f".format(it) },
-        "${prefix}promptMs" to promptMs?.let { "%.0f".format(it) },
-        "${prefix}predMs" to predictedMs?.let { "%.0f".format(it) },
-        "${prefix}cacheN" to cacheTokens,
-    ).filterValues { it != null }
+    fun toLogFields(prefix: String = ""): Map<String, Any?> {
+        val cacheHit = if (promptTokens != null && cacheTokens != null && promptTokens > 0) {
+            "%.2f".format(cacheTokens.toDouble() / promptTokens.toDouble())
+        } else {
+            null
+        }
+        val freshPrompt = if (promptTokens != null && cacheTokens != null) {
+            (promptTokens - cacheTokens).coerceAtLeast(0)
+        } else {
+            null
+        }
+        return linkedMapOf(
+            "${prefix}promptN" to promptTokens,
+            "${prefix}completionN" to completionTokens,
+            "${prefix}totalN" to totalTokens,
+            "${prefix}pp" to promptPerSecond?.let { "%.1f".format(it) },
+            "${prefix}tg" to predictedPerSecond?.let { "%.1f".format(it) },
+            "${prefix}promptMs" to promptMs?.let { "%.0f".format(it) },
+            "${prefix}predMs" to predictedMs?.let { "%.0f".format(it) },
+            "${prefix}cacheN" to cacheTokens,
+            "${prefix}cacheHit" to cacheHit,
+            "${prefix}freshN" to freshPrompt,
+        ).filterValues { it != null }
+    }
 }
 
 object LlmRequestIds {

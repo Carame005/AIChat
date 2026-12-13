@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class ChatRepository(
     private val characterRepository: CharacterRepository,
@@ -40,6 +41,8 @@ class ChatRepository(
     private val contextBudget: ContextBudgetManager = ContextBudgetManager(logger),
     private val inferenceLane: InferenceLane = InferenceLane(logger),
 ) {
+    /** Last firstKeptMessageId per conversation — detects sliding-window KV breaks. */
+    private val lastFirstKeptId = ConcurrentHashMap<String, String>()
     enum class SummaryStatus { OK, FAILED, PREEMPTED }
 
     data class SummaryOutcome(
@@ -540,6 +543,16 @@ class ChatRepository(
             continueMode -> "continue"
             else -> "new"
         }
+        val firstKept = built.firstKeptMessageId
+        val prevFirstKept = lastFirstKeptId[conversationId]
+        val prefixStable = when {
+            firstKept == null -> true
+            prevFirstKept == null -> true
+            else -> firstKept == prevFirstKept
+        }
+        if (firstKept != null) {
+            lastFirstKeptId[conversationId] = firstKept
+        }
         logger.d(
             LogCategory.PROMPT,
             "prompt.build",
@@ -561,6 +574,8 @@ class ChatRepository(
                 "maxTokens" to settings.maxTokens,
                 "overlap" to inferenceLane.isChatActive,
                 "preset" to if (useDarkPreset) "intense" else "standard",
+                "firstKeptId" to firstKept?.take(8),
+                "prefixStable" to prefixStable,
             ),
         )
         StreamReplyPlan(
